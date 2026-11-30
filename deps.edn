@@ -17,6 +17,7 @@
                  {jar-migrations/jar-migrations {:mvn/version "1.0.0"}
                   ch.qos.logback/logback-classic {:mvn/version "1.2.3"}
                   clj-test-containers/clj-test-containers {:mvn/version "0.7.1"}
+                  clj-commons/clj-yaml {:mvn/version "1.0.29"}
                   com.h2database/h2 {:mvn/version "2.1.214"}
                   hikari-cp/hikari-cp {:mvn/version "2.13.0"}
                   org.clojure/tools.trace {:mvn/version "0.7.11"}

@@ -1,0 +1,61 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Clojure ${{ matrix.clojure }} / JDK ${{ matrix.java }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - clojure: "1.10"
+            java: "8"
+          - clojure: "1.11"
+            java: "8"
+          - clojure: "1.11"
+            java: "11"
+          - clojure: "1.11"
+            java: "17"
+    env:
+      # deps.edn pins no top-level org.clojure/clojure, so each leg must
+      # select its version via an alias; bin/kaocha splices this into -M.
+      CLJ_CONFIG_ALIAS: ${{ matrix.clojure == '1.11' && ':clojure1.11' || ':clojure1.10' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - name: Install Clojure CLI
+        uses: DeLaGuardo/setup-clojure@13.1
+        with:
+          cli: latest
+
+      - name: Cache Maven deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2
+            ~/.gitlibs
+            ~/.deps.clj
+          key: deps-${{ runner.os }}-clj${{ matrix.clojure }}-jdk${{ matrix.java }}-${{ hashFiles('deps.edn', 'project.clj') }}
+          restore-keys: |
+            deps-${{ runner.os }}-clj${{ matrix.clojure }}-jdk${{ matrix.java }}-
+
+      - name: Run tests
+        run: bin/kaocha --reporter kaocha.report/documentation
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-clj${{ matrix.clojure }}-jdk${{ matrix.java }}
+          path: target/test-reports/
+          if-no-files-found: warn

@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
 
-clojure -J-Dclojure.main.report=stderr -Sforce -M:test-runner:dev "$@"
+clojure -J-Dclojure.main.report=stderr -Sforce -M:test-runner:dev${CLJ_CONFIG_ALIAS:-} "$@"
