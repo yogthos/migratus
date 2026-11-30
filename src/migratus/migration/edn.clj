@@ -57,8 +57,13 @@
                  (format "Unable to resolve %s/%s for migration %s"
                          mig-ns fn-name mig-name))))))
 
-(defmethod proto/make-migration* :edn
-  [_ mig-id mig-name payload config]
+(defn make-edn-migration
+  "Builds the migration an EDN payload describes, requiring its namespace and
+  resolving its fns by name. A named fn rather than the body of the
+  make-migration* method, so a tree-shaking build (such as Jolt's) can be told
+  by name that this runtime lookup never runs in a program without EDN
+  migrations."
+  [mig-id mig-name payload]
   (let [{:keys [ns up-fn down-fn transaction? repeatable?]
          :or   {up-fn "up" down-fn "down"}} (edn/read-string payload)
         mig-ns (to-sym ns)
@@ -80,6 +85,10 @@
                       transaction?
                       up-args
                       down-args))))
+
+(defmethod proto/make-migration* :edn
+  [_ mig-id mig-name payload config]
+  (make-edn-migration mig-id mig-name payload))
 
 (defmethod proto/get-extension* :edn
   [_]
