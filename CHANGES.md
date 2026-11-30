@@ -1,3 +1,7 @@
+### 1.6.9
+* move the EDN migration body into the named fn `migratus.migration.edn/make-edn-migration`, which `make-migration* :edn` now delegates to (behaviour unchanged), so a tree-shaking build such as Jolt's can allow-list its dynamic lookup by name via `:jolt/tree-shake {:allow-dynamic [migratus.migration.edn/make-edn-migration]}` instead of replacing the namespace ([#284](https://github.com/yogthos/migratus/pull/284))
+* switch CI from CircleCI/Travis to GitHub Actions, running the suite on Clojure 1.10/1.11 across JDK 8/11/17 ([#285](https://github.com/yogthos/migratus/pull/285))
+
 ### 1.6.8
 * add repeatable migrations (marked by `-- :repeatable`/`:repeatable? true` in the file content, checksum-tracked, always run last in a batch) ([#274](https://github.com/yogthos/migratus/issues/274))
 * add `:migrate-in-transaction?` to run a whole batch of pending migrations in a single transaction, rolling back the entire batch on failure ([#274](https://github.com/yogthos/migratus/issues/274))
