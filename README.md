@@ -1,6 +1,6 @@
 # Migratus
 
-[![CircleCI](https://dl.circleci.com/status-badge/img/gh/yogthos/migratus/tree/master.svg?style=svg)](https://dl.circleci.com/status-badge/redirect/gh/yogthos/migratus/tree/master)
+[![tests](https://github.com/yogthos/migratus/actions/workflows/test.yml/badge.svg)](https://github.com/yogthos/migratus/actions/workflows/test.yml)
 
 ![MIGRATE ALL THE THINGS!](https://cdn.rawgit.com/yogthos/migratus/master/migrate.png)
 
