@@ -60,6 +60,11 @@ This is necessary because JDBC does not have a method that allows you to
 send multiple SQL commands for execution.  Migratus will split your
 commands, and attempt to execute them inside of a transaction.
 
+`--` comments are removed before the SQL is sent to the database, and so are
+block comments that follow the last semicolon. String literals, quoted
+identifiers, and PostgreSQL's dollar-quoted function bodies are left as they
+are.
+
 Note that some databases, such as MySQL, do not support transactional DDL
 commands. If you're working with such a database then it will not be able
 to rollback all the DDL statements that were applied in case a statement
@@ -415,6 +420,7 @@ See test/migrations in this repository for an example of how database migrations
 
 If you want to do some processing of the sql before it gets executed, you can provide a `:modify-sql-fn` in the config data structure to do so.
 It expects a sql-string and can return either a modified sql-string or a sequence of sql-strings.
+Strings that contain nothing but comments are not executed.
 This is intended for use with http://2ndquadrant.com/en/resources/pglogical/ and similar systems, where DDL statements need to be executed via an extension-provided function.
 
 ## Usage
