@@ -180,10 +180,10 @@
     (proto/squash-migration-files* migration-type migration-dir migration-name ups downs)))
 
 (defn destroy [config name]
-  (let [migration-dir  (utils/find-migration-dir
-                         (utils/get-migration-dir config))
-        migration-name (->kebab-case name)
-        pattern        (re-pattern (str "[\\d]*-" migration-name "\\..*"))
-        migrations     (file-seq migration-dir)]
-    (doseq [f (filter #(re-find pattern (.getName ^File %)) migrations)]
-      (.delete ^File f))))
+  (let [migration-dir (utils/find-migration-dir
+                        (utils/get-migration-dir config))
+        names         (hash-set name (->kebab-case name))]
+    (doseq [^File f (file-seq migration-dir)
+            :let [[_ _id mig-name] (re-matches migration-file-pattern (.getName f))]
+            :when (contains? names mig-name)]
+      (.delete f))))

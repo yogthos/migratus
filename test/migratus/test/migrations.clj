@@ -1,6 +1,7 @@
 (ns migratus.test.migrations
   (:require
-    [clojure.test :refer [deftest is]]
+    [clojure.java.io :as io]
+    [clojure.test :refer [deftest is testing]]
     [migratus.migration.sql :as sql-mig]
     [migratus.migrations :as sut]
     [migratus.properties :as props]
@@ -165,3 +166,25 @@
           "repeatable migrations have no down")
       (is (= (utils/crc32 payload) (proto/checksum mig))
           "checksum is derived from the whole EDN payload, not just :up-fn"))))
+
+(deftest test-destroy
+  (let [dir     (io/file "test/migrations-destroy")
+        destroy (fn [name files]
+                  (.mkdirs dir)
+                  (doseq [f files]
+                    (spit (io/file dir f) ""))
+                  (try
+                    (sut/destroy {:migration-dir "migrations-destroy"} name)
+                    (set (map #(.getName %) (.listFiles dir)))
+                    (finally
+                      (utils/recursive-delete dir)
+                      (.delete dir))))]
+    (testing "all the files of the migration are deleted"
+      (is (= #{"2-bar.up.sql"}
+             (destroy "foo" ["1-foo.up.sql" "1-foo.down.sql" "2-bar.up.sql"]))))
+    (testing "a migration whose name merely ends with the given one is left alone"
+      (is (= #{"2-create-foo.up.sql" "2-create-foo.down.sql"}
+             (destroy "foo" ["1-foo.up.sql" "2-create-foo.up.sql" "2-create-foo.down.sql"]))))
+    (testing "the name can be given as it is in the file or as it was passed to create"
+      (is (= #{} (destroy "create_foo" ["1-create_foo.up.sql"])))
+      (is (= #{} (destroy "createFoo" ["1-create-foo.up.sql"]))))))
