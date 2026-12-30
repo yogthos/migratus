@@ -1,3 +1,15 @@
+### Unreleased
+* fix migrations with a comment after the last semicolon failing on PostgreSQL, including block comments and `:expect-results?` migrations ([#208](https://github.com/yogthos/migratus/issues/208))
+* don't take `--` inside a string literal, quoted identifier, block comment, or dollar-quoted function body for a comment, and keep the indentation of multi-line literals
+* don't drop SQL that's on the same line as a `--;;` separator, and don't execute sections that contain only comments
+* throw when the migration table can't be reserved for a reason other than another instance having reserved it, such as a missing permission or a failed spec, instead of returning `:ignore` without running any migrations ([#241](https://github.com/yogthos/migratus/issues/241))
+* fix migrations being ignored when `:migration-table-name` contains a slash
+* throw the error that made a migration fail on PostgreSQL, rather than "current transaction is aborted"
+* fix `:modify-sql-fn` returning several statements for the init script or the migration table
+* fix `:expect-results?` with CRLF line endings, and with `:command-separator`
+* fix `destroy` and `create-squash` also deleting migrations whose name ends with the given one, e.g. `create-foo` for `foo`, and not finding names that contain underscores or capitals
+* log an error rather than throw a `NullPointerException` when the init script is missing from a jar
+
 ### 1.6.9
 * move the EDN migration body into the named fn `migratus.migration.edn/make-edn-migration`, which `make-migration* :edn` now delegates to (behaviour unchanged), so a tree-shaking build such as Jolt's can allow-list its dynamic lookup by name via `:jolt/tree-shake {:allow-dynamic [migratus.migration.edn/make-edn-migration]}` instead of replacing the namespace ([#284](https://github.com/yogthos/migratus/pull/284))
 * switch CI from CircleCI/Travis to GitHub Actions, running the suite on Clojure 1.10/1.11 across JDK 8/11/17 ([#285](https://github.com/yogthos/migratus/pull/285))

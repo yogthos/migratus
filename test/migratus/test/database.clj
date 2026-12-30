@@ -26,7 +26,7 @@
             [migratus.test.migration.sql :as test-sql]
             [migratus.utils :as utils])
   (:import java.io.File
-           java.sql.Connection
+           [java.sql Connection SQLException]
            java.util.jar.JarFile
            (java.util.concurrent CancellationException)))
 
@@ -89,7 +89,9 @@
     (let [jar-file    (JarFile. "test/migrations-jar/init-test.jar")
           init-script (find-init-script-resource "migrations/" jar-file "init.sql")]
       (is (not (nil? init-script)))
-      (is (= "CREATE SCHEMA foo;\n" (slurp init-script))))))
+      (is (= "CREATE SCHEMA foo;\n" (slurp init-script)))))
+  (testing "a script that isn't in the JAR file isn't found"
+    (is (nil? (find-init-script-resource "migrations/" (JarFile. "test/migrations-jar/init-test.jar") "nope.sql")))))
 
 (deftest test-make-store
   (testing "should create default table name"
@@ -246,6 +248,40 @@
                          sql)))
     (is @hook-called)))
 
+(defn- add-extra-table [sql]
+  [sql "CREATE TABLE IF NOT EXISTS extra(id bigint)"])
+
+(deftest test-modify-sql-fn-can-return-multiple-statements
+  (testing "for the statements that set up the migration table"
+    (core/migrate (assoc config
+                    :migration-dir "migrations-no-such-dir"
+                    :modify-sql-fn add-extra-table))
+    (is (test-sql/verify-table-exists? config "foo_bar"))
+    (is (test-sql/verify-table-exists? config "extra")))
+  (testing "for the init script"
+    (doseq [in-transaction? [true false]]
+      (test-sql/reset-db)
+      (core/init (assoc config
+                   :init-script "init.sql"
+                   :init-in-transaction? in-transaction?
+                   :modify-sql-fn add-extra-table))
+      (is (test-sql/verify-table-exists? config "foo"))
+      (is (test-sql/verify-table-exists? config "extra")))))
+
+(deftest test-migration-table-name-with-slash
+  (let [config (assoc config :migration-table-name "\"a/b\"")]
+    (is (nil? (core/migrate config)))
+    (is (test-sql/verify-table-exists? config "foo"))
+    (is (= 3 (count (core/completed-list config))))
+    (core/down config 20111202110600)
+    (is (= 2 (count (core/completed-list config))))))
+
+(deftest test-mark-not-complete-all-accepts-a-wrapped-connection
+  (core/migrate config)
+  (with-open [conn (jdbc/get-connection (:db config))]
+    (mark-not-complete-all {:connection conn} "foo_bar" [20111202110600 20111202113000]))
+  (is (= ["multiple-statements"] (core/completed-list config))))
+
 (deftest test-migrate-until-just-before
   (is (not (test-sql/verify-table-exists? config "foo")))
   (is (not (test-sql/verify-table-exists? config "bar")))
@@ -352,6 +388,29 @@
   (run-test test-migration-ignored-when-already-reserved)
 
   )
+
+(deftest test-failure-to-reserve-is-not-a-reservation
+  (testing "an error that isn't about another instance's reservation is thrown (#241)"
+    (doseq [e [(ex-info "Call to next.jdbc.sql/insert! did not conform to spec." {})
+               (SQLException. "permission denied for table foo_bar" "42501")
+               (SQLException. "connection refused" "08001")]]
+      (with-redefs [sql/insert! (fn [& _] (throw e))]
+        (is (identical? e (try (core/migrate config) (catch Exception e e))))
+        (is (identical? e (try (core/migrate (assoc config :migration-dir "migrations-no-tx"))
+                               (catch Exception e e))))))
+    (is (not (test-sql/verify-table-exists? config "foo"))))
+  (testing "a conflicting row or lock means the table is reserved"
+    (doseq [e [(SQLException. "duplicate key" "23505")
+               (SQLException. "lock timeout" "HYT00")
+               (SQLException. "no SQLState, as from SQLite")]]
+      (with-redefs [sql/insert! (fn [& _] (throw e))]
+        (is (= :ignore (core/migrate config)))))))
+
+(deftest test-original-error-is-thrown-when-unreserving-fails
+  (testing "Postgres rejects every statement, including the delete, once one failed in a transaction"
+    (with-redefs [sql/delete! (fn [& _] (throw (SQLException. "current transaction is aborted" "25P02")))]
+      (is (thrown-with-msg? SQLException #"MOST"
+            (core/migrate (assoc config :migration-dir "migrations-intentionally-broken")))))))
 
 (defn copy-dir
   [^File from ^File to]

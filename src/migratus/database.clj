@@ -44,15 +44,62 @@
 
 (def reserved-id -1)
 
-(defn mark-reserved [db table-name]
-  (boolean
-    (try
-      (sql/insert! (connection-or-spec db) (keyword table-name) {:id reserved-id} {:return-keys false})
-      (catch Exception e
-        (log/infof "mark-reserved failed %s" (ex-message e))))))
+(defn- table-key
+  "The table name as the keyword that the next.jdbc.sql functions expect.
+   `(keyword \"a/b\")` would lose the part before the slash, taking it for a
+   namespace."
+  [table-name]
+  (keyword nil table-name))
+
+(defn- reservation-conflict?
+  "True if e, thrown by inserting the reservation row, can mean that another
+   instance has the table reserved: a duplicate key, a lock timeout, etc.
+   Drivers don't agree on the SQLState for those (SQLite has none at all), so
+   this rules out the ones that can't be: failure to connect (08), to log in
+   (28), and SQL that is invalid or not permitted (42)."
+  [e]
+  (and (instance? SQLException e)
+       (let [state (str (.getSQLState ^SQLException e))]
+         (not-any? #(str/starts-with? state %) ["08" "28" "42"]))))
+
+(defn mark-reserved
+  "Reserves the migration table, so that only one instance at a time runs
+   migrations. Returns false if it's already reserved, throws if the attempt
+   failed for any other reason."
+  [db table-name]
+  (try
+    (sql/insert! (connection-or-spec db) (table-key table-name) {:id reserved-id} {:return-keys false})
+    true
+    (catch Exception e
+      (when-not (reservation-conflict? e)
+        (log/error e "failed to reserve migration table" (str "'" table-name "'"))
+        (throw e))
+      (log/infof "mark-reserved failed %s" (ex-message e))
+      false)))
 
 (defn mark-unreserved [db table-name]
-  (sql/delete! (connection-or-spec db) (keyword table-name) ["id=?" reserved-id]))
+  (sql/delete! (connection-or-spec db) (table-key table-name) ["id=?" reserved-id]))
+
+(defn- with-reservation
+  "Calls f with the migration table reserved. Returns the result of f, or
+   :ignore without calling it if another instance has the table reserved."
+  [db table-name f]
+  (if (mark-reserved db table-name)
+    (let [result (try
+                   (f)
+                   (catch Throwable t
+                     ;; After a failed statement Postgres rejects any other in
+                     ;; the same transaction, this one included. That mustn't
+                     ;; replace the error that explains what went wrong.
+                     (try
+                       (mark-unreserved db table-name)
+                       (catch Exception e
+                         (log/warn "failed to unreserve migration table" (str "'" table-name "':")
+                                   (ex-message e))))
+                     (throw t)))]
+      (mark-unreserved db table-name)
+      result)
+    :ignore))
 
 (defn complete? [db table-name id]
   (first (sql/query (connection-or-spec db)
@@ -69,63 +116,59 @@
 (defn mark-complete [db table-name description id]
   (log/debug "marking" id "complete")
   (sql/insert! (connection-or-spec db)
-               (keyword table-name)
+               (table-key table-name)
                {:id          id
                 :applied     (java.sql.Timestamp. (.getTime (java.util.Date.)))
                 :description description}))
 
 (defn mark-not-complete [db table-name id]
   (log/debug "marking" id "not complete")
-  (sql/delete! (connection-or-spec db) (keyword table-name) ["id=?" id]))
+  (sql/delete! (connection-or-spec db) (table-key table-name) ["id=?" id]))
 
 (defn mark-not-complete-all [db table-name ids]
   (log/debug "marking" ids "not complete")
   (when (seq ids)
-    (jdbc/execute! db [(str "DELETE FROM " table-name " WHERE id IN ("
-                           (str/join "," ids)
-                           ")")])))
+    (jdbc/execute! (connection-or-spec db)
+                   [(str "DELETE FROM " table-name " WHERE id IN ("
+                         (str/join "," ids)
+                         ")")])))
 
 (defn migrate-up* [db {:keys [tx-handles-ddl?] :as config} {:keys [name] :as migration}]
   (let [id         (proto/id migration)
         table-name (migration-table-name config)]
-    (if (mark-reserved db table-name)
-      (try
-        (when-not (complete? db table-name id)
-          (proto/up migration (assoc config :conn db))
-          (mark-complete db table-name name id)
-          :success)
-        (catch Throwable up-e
-          (if tx-handles-ddl?
-            (log/error (format "Migration %s failed because %s" name (.getMessage up-e)))
-            (do
-              (log/error (format "Migration %s failed because %s backing out" name (.getMessage up-e)))
-              (try
-                (proto/down migration (assoc config :conn db))
-                (catch Throwable down-e
-                  (log/debug down-e (format "As expected, one of the statements failed in %s while backing out the migration" name))))))
-          (throw up-e))
-        (finally
-          (mark-unreserved db table-name)))
-      :ignore)))
+    (with-reservation db table-name
+      (fn []
+        (try
+          (when-not (complete? db table-name id)
+            (proto/up migration (assoc config :conn db))
+            (mark-complete db table-name name id)
+            :success)
+          (catch Throwable up-e
+            (if tx-handles-ddl?
+              (log/error (format "Migration %s failed because %s" name (.getMessage up-e)))
+              (do
+                (log/error (format "Migration %s failed because %s backing out" name (.getMessage up-e)))
+                (try
+                  (proto/down migration (assoc config :conn db))
+                  (catch Throwable down-e
+                    (log/debug down-e (format "As expected, one of the statements failed in %s while backing out the migration" name))))))
+            (throw up-e)))))))
 
 (defn migrate-down* [db config migration]
   (let [id         (proto/id migration)
         table-name (migration-table-name config)]
-    (if (mark-reserved db table-name)
-      (try
+    (with-reservation db table-name
+      (fn []
         (when (complete? db table-name id)
           (proto/down migration (assoc config :conn db))
           (mark-not-complete db table-name id)
-          :success)
-        (finally
-          (mark-unreserved db table-name)))
-      :ignore)))
+          :success)))))
 
 (defn mark-complete-repeatable [db table-name description id checksum]
   (log/debug "marking repeatable" description "complete with checksum" checksum)
   (mark-not-complete db table-name id)
   (sql/insert! (connection-or-spec db)
-               (keyword table-name)
+               (table-key table-name)
                {:id          id
                 :applied     (java.sql.Timestamp. (.getTime (java.util.Date.)))
                 :description description
@@ -134,17 +177,22 @@
 (defn migrate-repeatable-up* [db config name checksum migration]
   (let [id         (proto/id migration)
         table-name (migration-table-name config)]
-    (if (mark-reserved db table-name)
-      (try
-        (proto/up migration (assoc config :conn db))
-        (mark-complete-repeatable db table-name name id checksum)
-        :success
-        (catch Throwable up-e
-          (log/error (format "Repeatable migration %s failed because %s" name (.getMessage up-e)))
-          (throw up-e))
-        (finally
-          (mark-unreserved db table-name)))
-      :ignore)))
+    (with-reservation db table-name
+      (fn []
+        (try
+          (proto/up migration (assoc config :conn db))
+          (mark-complete-repeatable db table-name name id checksum)
+          :success
+          (catch Throwable up-e
+            (log/error (format "Repeatable migration %s failed because %s" name (.getMessage up-e)))
+            (throw up-e)))))))
+
+(defn- execute-modified!
+  "Runs each of the statements that modify-sql-fn, as returned by
+   wrap-modify-sql-fn, makes out of sql."
+  [connectable modify-sql-fn sql]
+  (doseq [statement (modify-sql-fn sql)]
+    (jdbc/execute! connectable [statement])))
 
 (defn- repeatable-row?
   "Repeatable migrations are recorded with a checksum; regular ones without.
@@ -189,8 +237,8 @@
   [db table-name modify-sql-fn]
   (when-not (contains? (column-names db table-name) "checksum")
     (log/info "adding checksum column to migration table" (str "'" table-name "'"))
-    (jdbc/execute! (connection-or-spec db)
-                   (modify-sql-fn (str "ALTER TABLE " table-name " ADD checksum BIGINT")))))
+    (execute-modified! (connection-or-spec db) modify-sql-fn
+                       (str "ALTER TABLE " table-name " ADD checksum BIGINT"))))
 
 (defn clear-repeatable-checksums* [db table-name]
   (when (contains? (column-names db table-name) "checksum")
@@ -199,15 +247,12 @@
 
 (defn squash* [db config ids name]
   (let [table-name (migration-table-name config)]
-    (if (mark-reserved db table-name)
-      (try
+    (with-reservation db table-name
+      (fn []
         (when (complete-all? db table-name ids)
           (mark-not-complete-all db table-name ids)
-          (mark-complete db table-name name (first ids)) 
-          :success)
-        (finally
-          (mark-unreserved db table-name)))
-      :ignore)))
+          (mark-complete db table-name name (first ids))
+          :success)))))
 
 (defn find-init-script-file [migration-dir init-script-name]
   (first
@@ -217,12 +262,12 @@
 (defn find-init-script-resource [migration-dir ^JarFile jar init-script-name]
   (let [init-script-path (utils/normalize-path
                            (.getPath (io/file migration-dir init-script-name)))]
-    (->> (.entries jar)
-         (enumeration-seq)
-         (filter (fn [^JarEntry entry]
-                   (.endsWith (.getName entry) init-script-path)))
-         (first)
-         (.getInputStream jar))))
+    (some->> (.entries jar)
+             (enumeration-seq)
+             (filter (fn [^JarEntry entry]
+                       (.endsWith (.getName entry) init-script-path)))
+             (first)
+             (.getInputStream jar))))
 
 (defn find-init-script [dir init-script-name]
   (let [dir (utils/ensure-trailing-slash dir)]
@@ -328,12 +373,12 @@
   (log/info "creating migration table" (str "'" table-name "'"))
   (let [timestamp-column-type (datetime-backend? db)]
     (jdbc/with-transaction [t-con (connection-or-spec db)]
-      (jdbc/execute!
+      (execute-modified!
        t-con
-       (modify-sql-fn
-        (str "CREATE TABLE " table-name
-             " (id BIGINT UNIQUE NOT NULL, applied " timestamp-column-type
-             ", description VARCHAR(1024), checksum BIGINT )"))))))
+       modify-sql-fn
+       (str "CREATE TABLE " table-name
+            " (id BIGINT UNIQUE NOT NULL, applied " timestamp-column-type
+            ", description VARCHAR(1024), checksum BIGINT )")))))
 
 (defn update-migration-table!
   "Adds the description and applied columns to a migration table created by an
@@ -348,7 +393,8 @@
                           ["applied" (datetime-backend? db)]])]
     (jdbc/with-transaction [t-con (connection-or-spec db)]
       (doseq [[column type] missing]
-        (jdbc/execute! t-con (modify-sql-fn (str "ALTER TABLE " table-name " ADD " column " " type)))))))
+        (execute-modified! t-con modify-sql-fn
+                           (str "ALTER TABLE " table-name " ADD " column " " type))))))
 
 
 (defn init-schema! [db table-name modify-sql-fn]
@@ -364,7 +410,7 @@
   (or (migration-table-up-to-date? db table-name)
       (update-migration-table! db modify-sql-fn table-name)))
 
-(defn run-init-script! [init-script-name init-script conn modify-sql-fn transaction?]
+(defn run-init-script! [init-script-name init-script conn modify-sql-fn _transaction?]
   (try
     (log/info "running initialization script '" init-script-name "'")
     (log/trace "\n" init-script "\n")
@@ -373,9 +419,7 @@
     ;; statement text is preserved verbatim (comments are not stripped) so that
     ;; '--' inside string literals is left intact for the driver to parse.
     (doseq [command (sql-mig/split-init-commands init-script)]
-      (if transaction?
-        (jdbc/execute! conn (modify-sql-fn command))
-        (jdbc/execute! conn (modify-sql-fn command) {})))
+      (execute-modified! conn modify-sql-fn command))
     (catch Throwable t
       (log/error t "failed to initialize the database with:\n" init-script "\n")
       (throw t))))
