@@ -120,6 +120,8 @@
     (is (= ["select 2; /*!40101 SET NAMES utf8 */"]
            (split-commands "select 2; /*!40101 SET NAMES utf8 */" false))
         "MySQL runs the contents of these"))
+  (testing "a semicolon inside a block comment isn't the last one"
+    (is (= ["select 2 /* a; /* b */"] (split-commands "select 2 /* a; /* b */" false))))
   (testing "'--' that doesn't start a comment is preserved"
     (doseq [sql ["insert into t values ('5--10');"
                  "insert into t values ('it''s -- fine', '--');"

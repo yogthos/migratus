@@ -276,6 +276,11 @@
     (core/down config 20111202110600)
     (is (= 2 (count (core/completed-list config))))))
 
+(deftest test-migration-table-name-as-symbol
+  (let [config (assoc config :migration-table-name 'foo_bar)]
+    (is (nil? (core/migrate config)))
+    (is (= 3 (count (core/completed-list config))))))
+
 (deftest test-mark-not-complete-all-accepts-a-wrapped-connection
   (core/migrate config)
   (with-open [conn (jdbc/get-connection (:db config))]
@@ -393,7 +398,8 @@
   (testing "an error that isn't about another instance's reservation is thrown (#241)"
     (doseq [e [(ex-info "Call to next.jdbc.sql/insert! did not conform to spec." {})
                (SQLException. "permission denied for table foo_bar" "42501")
-               (SQLException. "connection refused" "08001")]]
+               (SQLException. "connection refused" "08001")
+               (SQLException. "cannot execute INSERT in a read-only transaction" "25006")]]
       (with-redefs [sql/insert! (fn [& _] (throw e))]
         (is (identical? e (try (core/migrate config) (catch Exception e e))))
         (is (identical? e (try (core/migrate (assoc config :migration-dir "migrations-no-tx"))

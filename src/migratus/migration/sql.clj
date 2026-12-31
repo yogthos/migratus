@@ -40,7 +40,8 @@
     Pattern/DOTALL))
 
 (def ^:private ^Pattern trailing-block-comments
-  (Pattern/compile (str ";\\s*(?:" block-comment "\\s*)++\\z")))
+  "Also matches any other token, so that a semicolon inside one isn't found."
+  (Pattern/compile (str sql-token "|;\\s*(?:" block-comment "\\s*)++\\z") Pattern/DOTALL))
 
 (def ^:private ^Pattern no-sql
   (Pattern/compile (str "(?:\\s|" block-comment ")*+")))
@@ -88,7 +89,8 @@
   [command expect-results?]
   (-> command
       (remove-line-comments (if expect-results? (complement expectation) (constantly true)))
-      (str/replace trailing-block-comments ";")
+      (str/replace trailing-block-comments
+                   (fn [[token]] (if (str/starts-with? token ";") ";" token)))
       (str/trim)))
 
 (defn- no-sql?

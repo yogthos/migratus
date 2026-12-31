@@ -2,7 +2,7 @@
 * fix migrations with a comment after the last semicolon failing on PostgreSQL, including block comments and `:expect-results?` migrations ([#208](https://github.com/yogthos/migratus/issues/208))
 * don't take `--` inside a string literal, quoted identifier, block comment, or dollar-quoted function body for a comment, and keep the indentation of multi-line literals
 * don't drop SQL that's on the same line as a `--;;` separator, and don't execute sections that contain only comments
-* throw when the migration table can't be reserved for a reason other than another instance having reserved it, such as a missing permission or a failed spec, instead of returning `:ignore` without running any migrations ([#241](https://github.com/yogthos/migratus/issues/241))
+* throw when the migration table can't be reserved for a reason other than another instance having reserved it, such as a missing permission, a read-only connection or a failed spec, instead of returning `:ignore` without running any migrations ([#241](https://github.com/yogthos/migratus/issues/241))
 * fix migrations being ignored when `:migration-table-name` contains a slash
 * throw the error that made a migration fail on PostgreSQL, rather than "current transaction is aborted"
 * fix `:modify-sql-fn` returning several statements for the init script or the migration table

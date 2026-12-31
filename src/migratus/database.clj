@@ -49,18 +49,19 @@
    `(keyword \"a/b\")` would lose the part before the slash, taking it for a
    namespace."
   [table-name]
-  (keyword nil table-name))
+  (keyword nil (str table-name)))
 
 (defn- reservation-conflict?
   "True if e, thrown by inserting the reservation row, can mean that another
    instance has the table reserved: a duplicate key, a lock timeout, etc.
    Drivers don't agree on the SQLState for those (SQLite has none at all), so
    this rules out the ones that can't be: failure to connect (08), to log in
-   (28), and SQL that is invalid or not permitted (42)."
+   (28), SQL that is invalid or not permitted (42), and a read-only transaction
+   (25006), such as on a replica."
   [e]
   (and (instance? SQLException e)
        (let [state (str (.getSQLState ^SQLException e))]
-         (not-any? #(str/starts-with? state %) ["08" "28" "42"]))))
+         (not-any? #(str/starts-with? state %) ["08" "28" "42" "25006"]))))
 
 (defn mark-reserved
   "Reserves the migration table, so that only one instance at a time runs

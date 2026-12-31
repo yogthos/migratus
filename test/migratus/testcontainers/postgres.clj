@@ -121,6 +121,11 @@
         (jdbc/execute! ds ["GRANT SELECT ON failure_migrations TO reader"])
         (with-open [conn (jdbc/get-connection ds {:user "reader" :password "pw"})]
           (is (thrown-with-msg? Exception #"permission denied"
+                (migratus/migrate (assoc config :db {:connection conn})))))
+        (jdbc/execute! ds ["GRANT INSERT, DELETE ON failure_migrations TO reader"])
+        (jdbc/execute! ds ["ALTER ROLE reader SET default_transaction_read_only = on"])
+        (with-open [conn (jdbc/get-connection ds {:user "reader" :password "pw"})]
+          (is (thrown-with-msg? Exception #"read-only transaction"
                 (migratus/migrate (assoc config :db {:connection conn}))))))
       (testing "a failed migration doesn't leave the table reserved"
         (is (nil? (migratus/migrate config)))
