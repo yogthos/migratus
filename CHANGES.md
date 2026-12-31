@@ -8,6 +8,7 @@
 * fix `:modify-sql-fn` returning several statements for the init script or the migration table
 * fix `:expect-results?` with CRLF line endings, and with `:command-separator`
 * fix `destroy` and `create-squash` also deleting migrations whose name ends with the given one, e.g. `create-foo` for `foo`, and not finding names that contain underscores or capitals
+* fix `create-squash` deleting migration files before finding out that a later one isn't applied, deleting migrations outside the range that share a name with one inside, and creating files without an id when there's nothing in the range
 * log an error rather than throw a `NullPointerException` when the init script is missing from a jar
 
 ### 1.6.9

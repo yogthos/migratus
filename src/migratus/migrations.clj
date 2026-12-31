@@ -179,11 +179,22 @@
         migration-name (->kebab-case (str id "-" name))]
     (proto/squash-migration-files* migration-type migration-dir migration-name ups downs)))
 
+(defn- delete-migration-files
+  "Deletes the files for which (delete? id name) returns true."
+  [config delete?]
+  (doseq [^File f (file-seq (utils/find-migration-dir
+                              (utils/get-migration-dir config)))
+          :let [[_ id mig-name] (re-matches migration-file-pattern (.getName f))]
+          :when (and id (delete? (parse-migration-id id) mig-name))]
+    (.delete f)))
+
 (defn destroy [config name]
-  (let [migration-dir (utils/find-migration-dir
-                        (utils/get-migration-dir config))
-        names         (hash-set name (->kebab-case name))]
-    (doseq [^File f (file-seq migration-dir)
-            :let [[_ _id mig-name] (re-matches migration-file-pattern (.getName f))]
-            :when (contains? names mig-name)]
-      (.delete f))))
+  (let [names (hash-set name (->kebab-case name))]
+    (delete-migration-files config (fn [_id mig-name] (contains? names mig-name)))))
+
+(defn destroy-ids
+  "Deletes the files of the migrations with the given ids. Unlike an id, a name
+   can be shared by several migrations."
+  [config ids]
+  (let [ids (set ids)]
+    (delete-migration-files config (fn [id _mig-name] (contains? ids id)))))

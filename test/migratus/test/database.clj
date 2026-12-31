@@ -502,6 +502,37 @@
       (finally
         (utils/recursive-delete migration-dir)))))
 
+(deftest test-create-squash-only-deletes-what-it-squashes
+  (let [dir    (io/file "test/migrations-squash")
+        config (assoc config :migration-dir "migrations-squash")
+        files  #(set (map (fn [^File f] (.getName f)) (.listFiles dir)))]
+    (try
+      (utils/recursive-delete dir)
+      (.mkdirs dir)
+      (doseq [[id name] [[1 "fix"] [2 "add"] [3 "fix"]]]
+        (spit (io/file dir (format "%d-%s.up.sql" id name)) (format "create table t%d(id int);" id))
+        (spit (io/file dir (format "%d-%s.down.sql" id name)) (format "drop table t%d;" id)))
+      (core/up config 1)
+      (testing "nothing is deleted if one of the migrations isn't applied"
+        (let [before (files)]
+          (is (thrown-with-msg? IllegalArgumentException #"Migration 2 is not applied"
+                (core/create-squash config 1 2 "squashed")))
+          (is (= before (files)))))
+      (testing "nothing is created if there are no migrations in the range"
+        (let [before (files)]
+          (is (thrown-with-msg? IllegalArgumentException #"No migrations between 7 and 9"
+                (core/create-squash config 7 9 "squashed")))
+          (is (= before (files)))))
+      (testing "a migration outside the range is kept, even if it has the same name as one inside"
+        (core/up config 2)
+        (core/create-squash config 1 2 "squashed")
+        (is (= #{"2-squashed.up.sql" "2-squashed.down.sql" "3-fix.up.sql" "3-fix.down.sql"}
+               (files)))
+        (is (= "create table t1(id int);\n--;;\ncreate table t2(id int);"
+               (slurp (io/file dir "2-squashed.up.sql")))))
+      (finally
+        (utils/recursive-delete dir)))))
+
 
 
 
