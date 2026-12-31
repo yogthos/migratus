@@ -95,7 +95,7 @@
   (->> (for [entry (enumeration-seq (.entries ^JarFile jar))
              :when (.matches (.getName ^JarEntry entry)
                              (str "^" (Pattern/quote dir) ".+"))
-             :let [entry-name       (.replaceAll (.getName ^JarEntry entry) dir "")
+             :let [entry-name       (subs (.getName ^JarEntry entry) (count dir))
                    relative-path    (utils/normalize-path entry-name)
                    last-slash-index (str/last-index-of entry-name "/")
                    file-name        (subs entry-name (if-not last-slash-index 0
@@ -148,15 +148,15 @@
    (find-or-create-migration-dir parent-dir dir
                                  (not= parent-dir utils/default-migration-parent)))
   ([parent-dir dir explicit-parent?]
-   (if-let [migration-dir (or (utils/find-migration-dir
-                                (ClassLoader/getSystemClassLoader)
-                                parent-dir dir explicit-parent?)
-                              (utils/find-migration-dir
-                                (.getContextClassLoader (Thread/currentThread))
-                                parent-dir dir explicit-parent?))]
+   (if-let [migration-dir (when-not explicit-parent?
+                            (or (utils/find-migration-dir
+                                  (ClassLoader/getSystemClassLoader) parent-dir dir)
+                                (utils/find-migration-dir
+                                  (.getContextClassLoader (Thread/currentThread)) parent-dir dir)))]
      migration-dir
 
-     ;; Couldn't find the migration dir, create it
+     ;; Couldn't find the migration dir, or it has to be in parent-dir: create
+     ;; it there unless it exists
      (let [new-migration-dir (io/file parent-dir dir)]
        (io/make-parents new-migration-dir ".")
        new-migration-dir))))
@@ -201,7 +201,8 @@
 
 (defn- timestamp-from-option [value]
   (cond
-    (instance? Instant value)
+    (and (instance? Instant value)
+         (utils/valid-timestamp? (utils/format-timestamp value)))
     (utils/format-timestamp value)
 
     (and (or (string? value) (integer? value))
@@ -211,6 +212,10 @@
     :else
     (throw (IllegalArgumentException.
              (str "Invalid migration timestamp: " (pr-str value))))))
+
+(def ^:private max-future-days
+  "A thousand years. A timestamp past the year 9999 has more than fourteen digits."
+  365000)
 
 (defn- create-timestamp [opts]
   (validate-create-options! opts)
@@ -222,7 +227,7 @@
     (cond
       (some? days)
       (do
-        (when-not (and (integer? days) (not (neg? days)))
+        (when-not (and (integer? days) (<= 0 days max-future-days))
           (throw (IllegalArgumentException.
                    (str "Invalid :future-days: " (pr-str days)))))
         (utils/format-timestamp

@@ -10,6 +10,13 @@
 * fix `destroy` and `create-squash` also deleting migrations whose name ends with the given one, e.g. `create-foo` for `foo`, and not finding names that contain underscores or capitals
 * fix `create-squash` deleting migration files before finding out that a later one isn't applied, deleting migrations outside the range that share a name with one inside, and creating files without an id when there's nothing in the range
 * log an error rather than throw a `NullPointerException` when the init script is missing from a jar
+* fix `rollback` taking the first rather than the last migration when several have the same applied time, as on MySQL ([#248](https://github.com/yogthos/migratus/issues/248))
+* use `:parent-migration-dir` for `init`, `migrate`, `destroy` and listing migrations as well, before the classpath ([#268](https://github.com/yogthos/migratus/issues/268))
+* match `:exclude-scripts` against the path relative to the migration directory as well as the file name ([#282](https://github.com/yogthos/migratus/issues/282))
+* add `:future-days` and `:timestamp` options to `create`. Behaviour change: `migrate` skips migrations whose id is a timestamp in the future ([#243](https://github.com/yogthos/migratus/issues/243))
+* add `rollback-steps` and `rollback-last-run`, and `--steps` and `--last-run` for the `rollback` CLI command. Behaviour change: `migrate` creates two tables to keep track of what it applied ([#35](https://github.com/yogthos/migratus/issues/35))
+* fix the `--until-just-before` and `--until-just-after` CLI options throwing a `ClassCastException`
+* fix `:migrate-in-transaction?` not rolling back the whole batch on Jolt
 
 ### 1.6.9
 * move the EDN migration body into the named fn `migratus.migration.edn/make-edn-migration`, which `make-migration* :edn` now delegates to (behaviour unchanged), so a tree-shaking build such as Jolt's can allow-list its dynamic lookup by name via `:jolt/tree-shake {:allow-dynamic [migratus.migration.edn/make-edn-migration]}` instead of replacing the namespace ([#284](https://github.com/yogthos/migratus/pull/284))

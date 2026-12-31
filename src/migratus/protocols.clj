@@ -61,12 +61,13 @@
 
 (defprotocol MigrationRunStore
   "Optional capability for stores that persist which migrations were applied
-  by each migrate invocation. Only used when the rollback-last-run feature is
-  available or requested."
+  by each migrate invocation, needed for rollback-last-run. Only used by a
+  migrate that has regular migrations to apply."
   (ensure-run-tracking [this]
     "Prepares any storage used to track migrate runs. Idempotent.")
   (start-run [this]
-    "Records the start of a migrate run and returns its run id.")
+    "Returns the id for a new migrate run, higher than that of any earlier one.
+    A run only becomes the most recent one once a migration is applied in it.")
   (migrate-up-in-run [this migration run-id]
     "Run and record an up migration as part of run-id.")
   (last-run-ids [this]

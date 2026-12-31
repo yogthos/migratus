@@ -287,7 +287,17 @@
                        :migration-dir        "migrations"}]
           (write-migration! mig-dir 20200101000009 "custom-only"
                             "SELECT 1;" "SELECT 1;")
-          (is (= [20200101000009] (mapv proto/id (sut/list-migrations config)))))))))
+          (is (= [20200101000009] (mapv proto/id (sut/list-migrations config))))))))
+  (testing "create adds the directory to an explicit parent rather than using a same-named one on the classpath"
+    (with-temp-root "issue268-create"
+      (fn [root]
+        (let [created (core/create {:parent-migration-dir (str root)
+                                    :migration-dir        "migrations-no-tx"}
+                                   "new-file")
+              on-classpath (map #(io/file "test/migrations-no-tx" %) created)]
+          (is (every? #(.exists (io/file root "migrations-no-tx" %)) created))
+          (is (not-any? #(.exists ^File %) on-classpath))
+          (run! #(.delete ^File %) on-classpath))))))
 
 ;; #282 ----------------------------------------------------------------------
 
@@ -324,7 +334,15 @@
                          "migrations/" jar
                          #{"sub/20200101000000-ignored.*" "20200101000002-ignored-by-name.*"}
                          nil)]
-              (is (= #{"20200101000001"} (set (map (comp first keys) migs)))))))))))
+              (is (= #{"20200101000001"} (set (map (comp first keys) migs))))))))))
+  (testing "a jar entry's relative path keeps a directory named like the migration directory"
+    (with-temp-root "issue282-jar-nested"
+      (fn [root]
+        (let [jar-file (write-jar! (io/file root "nested.jar")
+                                   [["migrations/old/migrations/20200101000000-ignored.up.sql" "SELECT 1;"]])]
+          (with-open [jar (JarFile. jar-file)]
+            (is (empty? (sut/find-migration-resources
+                          "migrations/" jar #{"old/migrations/*"} nil)))))))))
 
 ;; #243 creation --------------------------------------------------------------
 
@@ -352,6 +370,12 @@
             (is (thrown? IllegalArgumentException
                          (core/create invalid-config "bad" :sql {:timestamp "2099010100000"})))
             (is (not (.exists (io/file parent "invalid-create"))))))
+        (testing "days that don't lead to a fourteen-digit timestamp are rejected"
+          (let [invalid-config (assoc config :migration-dir "invalid-create-3")]
+            (doseq [days [4000000 Long/MAX_VALUE -1 "1"]]
+              (is (thrown? IllegalArgumentException
+                           (core/create invalid-config "bad" :sql {:future-days days}))))
+            (is (not (.exists (io/file parent "invalid-create-3"))))))
         (testing "positional timestamps and alias options are rejected before creating files"
           (let [invalid-config (assoc config :migration-dir "invalid-create-2")]
             (is (thrown? Exception

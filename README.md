@@ -237,6 +237,21 @@ This will result with up/down migration files being created prefixed with the cu
 20150701134958-create-user.down.sql
 ```
 
+#### Future migrations
+
+A migration can be created now to be applied later, e.g. to drop a column once nothing uses it anymore:
+
+```clojure
+;; 30 days from now
+(migratus/create config "drop-old-column" :sql {:future-days 30})
+;; at a given time, in UTC: yyyyMMddHHmmss, or a java.time.Instant
+(migratus/create config "drop-old-column" :sql {:timestamp "20300101000000"})
+```
+
+`migrate` skips a migration for as long as its id is a timestamp that's in the future. `pending-list` does
+list it, and `up` applies it regardless. This doesn't affect ids that aren't fourteen-digit timestamps, or
+repeatable migrations.
+
 ## Repeatable Migrations
 
 Some database objects, such as triggers, views, and stored procedures, are easier to maintain as a
@@ -374,7 +389,8 @@ Migratus is configured via a configuration map that you pass in as its first par
 To run migrations against a database use a :store of :database, and specify the database connection configuration in the :db key of the configuration map.
 
 * `:migration-dir` - directory where migration files are found
-* `:exclude-scripts` - a collection of script name globs that will be excluded from migrations
+* `:parent-migration-dir` - directory that contains the `:migration-dir`, defaults to `resources/`. When it's specified, the `:migration-dir` is looked for there before the classpath, and that's where `create` puts new migrations. Useful for e.g. a separate set of migrations for tests.
+* `:exclude-scripts` - a collection of globs for the scripts that will be excluded from migrations. They're matched against both the file name and the path relative to the `:migration-dir`, e.g. `["*.clj" "scripts/**"]`
 * `:db` - One of `java.sql.Connection` or `javax.sql.DataSource` instance (see [Alternative Setup](#alternative-setup)) or a `next.jdbc` database spec. See next.jdbc docs for the version you are using: https://cljdoc.org/d/com.github.seancorfield/next.jdbc/1.2.780/api/next.jdbc#get-datasource
 * `:command-separator` - the separator will be used to split the commands within each transaction when specified
 * `:expect-results?` - allows comparing migration query results using the `-- expect n` comment
@@ -432,6 +448,8 @@ This is intended for use with http://2ndquadrant.com/en/resources/pglogical/ and
    | `migratus.core/create`                    | Create a new migration with the current date.                                                                                                      |
    | `migratus.core/migrate`                   | Run `up` for any migrations that have not been run. Returns `nil` if successful, `:ignore` if the table is reserved. Supports thread cancellation. |
    | `migratus.core/rollback`                  | Run `down` for the last migration that was run.                                                                                                    |
+   | `migratus.core/rollback-steps`            | Run `down` for the last `n` migrations that were run.                                                                                              |
+   | `migratus.core/rollback-last-run`         | Run `down` for the migrations that were applied by the last `migrate` that applied any.                                                            |
    | `migratus.core/rollback-until-just-after` | Run `down` all migrations after `migration-id`. This only considers completed migrations, and will not migrate up.                                 |
    | `migratus.core/up`                        | Run `up` for the specified migration ids. Will skip any migration that is already up.                                                              |
    | `migratus.core/down`                      | Run `down` for the specified migration ids. Will skip any migration that is already down. 
@@ -443,6 +461,11 @@ This is intended for use with http://2ndquadrant.com/en/resources/pglogical/ and
    | `migratus.core/squash-between`           | Updates the migration table by marking the old IDs as squashed and replacing them with the new ID. No actual migration is applied, assuming they were previously applied.
 
 See the docstrings of each function for more details.
+
+What each `migrate` applied is kept, for the sake of `rollback-last-run`, in two tables next to the migration
+table: `migratus_runs_<hash>` and `migratus_run_migrations_<hash>`, where the hash is that of the
+`:migration-table-name`. They're created the first time that `migrate` has something to apply, so the database
+user needs to be permitted to create them, or to read and write them if they already exist.
 
 Migratus can also be used from leiningen if you add it as a plugin dependency.
 

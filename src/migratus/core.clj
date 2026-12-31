@@ -244,9 +244,10 @@
 
 (defn- run-migrate-batch
   "Applies regular and repeatable migrations as one migrate batch, recording
-   the regular migrations in a run when the store supports run tracking."
+   the regular migrations, if any, in a run when the store supports run tracking."
   [config store regular repeatable]
-  (let [run-aware? (satisfies? proto/MigrationRunStore store)]
+  (let [run-aware? (and (seq regular)
+                        (satisfies? proto/MigrationRunStore store))]
     ;; assert before opening the batch transaction (execute-in-tx), so an
     ;; incompatible migration is rejected without touching the database
     (assert-transactable! config (concat regular repeatable))
@@ -361,7 +362,8 @@
 
 (defn rollback-last-run
   "Rollback the migrations that are still completed and were applied by the most
-  recent migrate run."
+  recent migrate run. A migrate that had nothing to apply doesn't count as one.
+  Doing this again without a migrate in between doesn't roll back an older run."
   [config]
   (run (proto/make-store config) nil (partial rollback-last-run* config)))
 
