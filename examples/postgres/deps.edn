@@ -1,0 +1,9 @@
+{;; the migrations are in resources/migrations
+ :paths ["resources"]
+ :aliases
+ {:migratus {;; In your own project: {:mvn/version "<VERSION>"}
+             :extra-deps {migratus/migratus         {:local/root "../.."}
+                          org.postgresql/postgresql {:mvn/version "42.6.0"}}
+             ;; print errors rather than writing them to a file
+             :jvm-opts   ["-Dclojure.main.report=stderr"]
+             :main-opts  ["-m" "migratus.cli"]}}}

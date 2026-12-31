@@ -370,6 +370,11 @@
             (is (thrown? IllegalArgumentException
                          (core/create invalid-config "bad" :sql {:timestamp "2099010100000"})))
             (is (not (.exists (io/file parent "invalid-create"))))))
+        (testing "in a directory given by its absolute path, which is created"
+          (doseq [parent-config [{} {:parent-migration-dir (str parent)}]]
+            (let [dir     (.getAbsoluteFile (io/file root (str "absolute" (count parent-config))))
+                  created (core/create (assoc parent-config :migration-dir (str dir)) "absolute")]
+              (is (every? #(.exists (io/file dir %)) created)))))
         (testing "days that don't lead to a fourteen-digit timestamp are rejected"
           (let [invalid-config (assoc config :migration-dir "invalid-create-3")]
             (doseq [days [4000000 Long/MAX_VALUE -1 "1"]]

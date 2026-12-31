@@ -81,39 +81,45 @@
   (let [completed? (set (proto/completed-ids store))]
     (filter (comp completed? proto/id) (mig/list-migrations config))))
 
-(defn gather-migrations 
-  "Returns a list of all migrations from migration dir and db
+(defn gather-migrations
+  "Returns a list of all migrations from migration dir and db, ordered by id,
   with enriched data:
-    - date and time when was applied;
-    - migration type (:sql or :edn);
+    - date and time when was applied, unless it's a repeatable migration that
+      has changed since;
+    - migration type (:sql or :edn), if it's in the migration dir;
     - description;"
   [config store]
-  (let [completed-migrations (vec (proto/completed store))
-        available-migrations (->> (mig/list-migrations config)
-                                  (map (fn [mig] (assoc mig :mig-type (proto/migration-type mig)))))
-        merged-migrations-data (apply merge completed-migrations available-migrations)
-        grouped-migrations-by-id (group-by :id merged-migrations-data)
-        unify-mig-values (fn [[_ v]] (apply merge v))]
-    (map unify-mig-values grouped-migrations-by-id)))
+  (let [completed-migrations (map #(-> % (assoc :applied-checksum (:checksum %)) (dissoc :checksum))
+                                  (proto/completed store))
+        available-migrations (map #(assoc % :mig-type (proto/migration-type %))
+                                  (mig/list-migrations config))
+        unify-mig-values (fn [[_ v]]
+                           (let [{:keys [checksum applied-checksum] :as migration} (apply merge v)]
+                             (cond-> migration
+                               (and checksum (not= checksum applied-checksum)) (dissoc :applied))))]
+    (->> (concat completed-migrations available-migrations)
+         (group-by :id)
+         (map unify-mig-values)
+         (sort-by :id))))
 
 (defn all-migrations [config]
   (with-store
     [store (proto/make-store config)]
     (->> store
          (gather-migrations config)
-         (map (fn [e] {:id (:id e) :name (:name e) :applied (:applied e)})))))
+         (map (fn [e] {:id (:id e) :name (or (:name e) (:description e)) :applied (:applied e)})))))
 
 (defn migrations-between
-  "Returns a list of migrations between from(inclusive) and to(inclusive)."
+  "Returns a list of non-repeatable migrations between from(inclusive) and to(inclusive)."
   [config from to]
   (with-store
     [store (proto/make-store config)]
     (->> store
          (gather-migrations config)
          (filter (fn [e]
-                   (and (>= (:id e) from)
-                        (<= (:id e) to))))
-         (sort-by :id))))
+                   (and (not (or (:checksum e) (:applied-checksum e)))
+                        (>= (:id e) from)
+                        (<= (:id e) to)))))))
 
 (defn migration-name [migration]
   (str (proto/id migration) "-" (proto/name migration)))
@@ -122,13 +128,44 @@
   [migration]
   (satisfies? proto/RepeatableMigration migration))
 
+(defn- future-id?
+  "True for a valid fourteen-digit UTC timestamp later than now. Legacy or
+  invalid ids are never future."
+  [^Instant now id]
+  (when-let [instant (utils/parse-timestamp (str id))]
+    (.isAfter ^Instant instant now)))
+
 (defn- future-migration?
-  "True for a non-repeatable migration whose id is a valid fourteen-digit UTC
-  timestamp later than now. Legacy or invalid ids are never future."
-  [^Instant now migration]
+  "True for a non-repeatable migration that isn't to be applied until later."
+  [now migration]
   (and (not (repeatable-migration? migration))
-       (when-let [instant (utils/parse-timestamp (str (proto/id migration)))]
-         (.isAfter ^Instant instant now))))
+       (future-id? now (proto/id migration))))
+
+(defn migration-status
+  "Returns a map with :id, :name, :applied and :status for each migration in the
+  migration dir or the db, ordered by id. The status is one of
+    - :applied;
+    - :pending, to be applied by migrate, which for a repeatable migration can
+      be since it has changed;
+    - :future, not applied by migrate until the time in its id;
+    - :missing, applied but not in the migration dir."
+  [config]
+  (with-store
+    [store (proto/make-store config)]
+    (let [now        (utils/now)
+          completed? (set (proto/completed-ids store))]
+      (->> (gather-migrations config store)
+           (mapv (fn [{:keys [id name description applied mig-type checksum]}]
+                   {:id      id
+                    :name    (or name description)
+                    :applied applied
+                    :status  (cond
+                               (nil? mig-type) :missing
+                               ;; in a table created by an old version of
+                               ;; migratus applied can be missing
+                               (or applied (completed? id)) :applied
+                               (and (not checksum) (future-id? now id)) :future
+                               :else :pending)}))))))
 
 (defn uncompleted-migrations
   "Returns a list of uncompleted, non-repeatable migrations.

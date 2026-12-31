@@ -16,6 +16,14 @@
 * add `:future-days` and `:timestamp` options to `create`. Behaviour change: `migrate` skips migrations whose id is a timestamp in the future ([#243](https://github.com/yogthos/migratus/issues/243))
 * add `rollback-steps` and `rollback-last-run`, and `--steps` and `--last-run` for the `rollback` CLI command. Behaviour change: `migrate` creates two tables to keep track of what it applied ([#35](https://github.com/yogthos/migratus/issues/35))
 * fix the `--until-just-before` and `--until-just-after` CLI options throwing a `ClassCastException`
+* the CLI also takes its configuration from environment variables and from an EDN map given as `--config`, see [the README](README.md#using-migratus-from-the-command-line). Configuration files are read as plain EDN, so `#=` isn't evaluated anymore ([#240](https://github.com/yogthos/migratus/issues/240))
+* add a `status` CLI command, `migratus.core/migration-status`, and an example project for PostgreSQL ([#240](https://github.com/yogthos/migratus/issues/240))
+* fix `--help` for CLI commands. `reset --help` used to reset the database
+* fix the CLI on Jolt, and log messages running into each other on the JVM
+* allow `:migration-dir` to be an absolute path
+* fix the `list` CLI command always showing repeatable migrations as pending, listing migrations in no particular order, printing EDN that can't be read, and failing with databases that don't return a `java.util.Date`
+* fix `squashing-list` and `create-squash` failing if there's a repeatable migration in the range
+* don't log the credentials in a `:jdbcUrl`
 * fix `:migrate-in-transaction?` not rolling back the whole batch on Jolt
 
 ### 1.6.9

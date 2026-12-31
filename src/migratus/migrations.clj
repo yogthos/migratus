@@ -1,4 +1,5 @@
 (ns migratus.migrations
+  "Handles migrations stored on the filesystem or in a jar, as files."
   (:require
     [clojure.java.io :as io]
     [clojure.string :as str]
@@ -14,7 +15,14 @@
     [java.util.jar JarEntry JarFile]
     java.util.regex.Pattern))
 
-(defn ->kebab-case [s]
+(defn ->kebab-case
+  "Converts a string to kebab case:
+
+   - CamelCase to camel-case
+   - each run of whitespace to a single dash
+   - underscores to dashes
+   - upper case to lower case"
+  [s]
   (-> (reduce
         (fn [s c]
           (if (and
@@ -77,7 +85,13 @@
     (str (.relativize (.toPath (.getAbsoluteFile root))
                       (.toPath (.getAbsoluteFile f))))))
 
-(defn find-migration-files [migration-dir exclude-scripts properties]
+(defn find-migration-files
+  "Finds the migration files in migration-dir, a File, other than those that match
+   a glob in exclude-scripts. Returns a seq of maps, one for each file, that can
+   be merged into one of all migrations:
+
+   {<migration id> {<migration name> {:sql {:up <contents>}}}}"
+  [migration-dir exclude-scripts properties]
   (log/debug "Looking for migrations in" migration-dir)
   (->> (for [f (filter (fn [^File f] (.isFile f))
                        (file-seq migration-dir))
@@ -90,7 +104,9 @@
        (remove nil?)))
 
 
-(defn find-migration-resources [dir jar exclude-scripts properties]
+(defn find-migration-resources
+  "Like find-migration-files, for the migrations under dir in a JarFile."
+  [dir jar exclude-scripts properties]
   (log/debug "Looking for migrations in" dir jar)
   (->> (for [entry (enumeration-seq (.entries ^JarFile jar))
              :when (.matches (.getName ^JarEntry entry)
@@ -143,12 +159,14 @@
      (into {} (map fm) dirs))))
 
 (defn find-or-create-migration-dir
+  "Returns the migration directory. Creates it, along with its parents, if it
+   does not exist."
   ([dir] (find-or-create-migration-dir utils/default-migration-parent dir false))
   ([parent-dir dir]
    (find-or-create-migration-dir parent-dir dir
                                  (not= parent-dir utils/default-migration-parent)))
   ([parent-dir dir explicit-parent?]
-   (if-let [migration-dir (when-not explicit-parent?
+   (if-let [migration-dir (when-not (or explicit-parent? (.isAbsolute (io/file dir)))
                             (or (utils/find-migration-dir
                                   (ClassLoader/getSystemClassLoader) parent-dir dir)
                                 (utils/find-migration-dir
@@ -157,7 +175,7 @@
 
      ;; Couldn't find the migration dir, or it has to be in parent-dir: create
      ;; it there unless it exists
-     (let [new-migration-dir (io/file parent-dir dir)]
+     (let [new-migration-dir (utils/migration-dir-in parent-dir dir)]
        (io/make-parents new-migration-dir ".")
        new-migration-dir))))
 
@@ -181,7 +199,9 @@
                                  id (pr-str (keys mig))))))
     (throw (Exception. (str "Invalid migration id: " id)))))
 
-(defn list-migrations [config]
+(defn list-migrations
+  "Finds all migrations and returns a seq of Migration instances."
+  [config]
   (doall
     (for [[id mig] (find-migrations (utils/get-migration-dir config)
                                     (utils/get-exclude-scripts config)
@@ -240,6 +260,9 @@
       (utils/timestamp))))
 
 (defn create
+  "Creates the files for a new migration in the migration directory, which is
+   created as well if it does not exist. Returns the names of the files.
+   See migratus.core/create for opts."
   ([config name migration-type]
    (create config name migration-type {}))
   ([config name migration-type opts]
@@ -273,7 +296,9 @@
               :when (and id (delete? (parse-migration-id id) mig-name))]
         (.delete f)))))
 
-(defn destroy [config name]
+(defn destroy
+  "Deletes the files, both up and down, of the migrations with the given name."
+  [config name]
   (let [names (hash-set name (->kebab-case name))]
     (delete-migration-files config (fn [_id mig-name] (contains? names mig-name)))))
 

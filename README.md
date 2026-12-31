@@ -144,6 +144,11 @@ The environment variable associated with the `database.table` key will replace `
 
 ### Setup
 
+Migratus can be used as a library in your project, or [from the command line](#using-migratus-from-the-command-line).
+There is also a third party option to run it as a native binary, for PostgreSQL only.
+
+#### Using Migratus as a library
+
 - Add Migratus as a dependency to your `project.clj`
 ```clojure
 :dependencies [[migratus <VERSION>]]
@@ -215,6 +220,60 @@ It is possible to pass a `java.sql.Connection` or `javax.sql.DataSource` in plac
 
 (def config {:db {:datasource (hk/make-datasource datasource-options)}})
 ```
+
+#### Using Migratus from the command line
+
+The `migratus.cli` namespace has a `-main` function. With an alias such as this one in `deps.edn`, along with
+the driver for your database:
+
+```clojure
+:aliases {:migratus {:extra-deps {migratus/migratus         {:mvn/version "<VERSION>"}
+                                  org.postgresql/postgresql {:mvn/version "<VERSION>"}}
+                     :main-opts  ["-m" "migratus.cli"]}}
+```
+
+it can be run like this:
+
+```shell
+clojure -M:migratus status                # all migrations, and whether they're applied
+clojure -M:migratus list --applied        # or --pending, --available; --format plain, edn or json
+clojure -M:migratus create create-user
+clojure -M:migratus migrate               # --until-just-before ID
+clojure -M:migratus rollback              # --steps N, --last-run, --until-just-after ID
+clojure -M:migratus up 20111206154000
+clojure -M:migratus down 20111206154000
+clojure -M:migratus --help                # migrate --help etc. for the options of a command
+```
+
+The [configuration](#configuration) is merged from these sources, the later ones taking precedence:
+
+1. The file `migratus.edn`, or the one given as `--config-file NAME` or `--config NAME`.
+2. Environment variables: `MIGRATUS_CONFIG` for the whole configuration, or `MIGRATUS_STORE`,
+   `MIGRATUS_MIGRATION_DIR`, `MIGRATUS_DB_SPEC`, `MIGRATUS_TABLE_NAME` and `MIGRATUS_INIT_IN_TRANSACTION`
+   for parts of it. `MIGRATUS_CONFIG` and `MIGRATUS_DB_SPEC` are EDN maps.
+3. An EDN map given as `--config`, e.g. `--config '{:migration-table-name "foo_bar"}'`.
+
+These come before the command: `clojure -M:migratus --config-file dev.edn migrate`.
+
+See [examples/postgres](examples/postgres) for a complete project.
+
+#### Using Migratus with Jolt
+
+Migratus runs on [Jolt](https://github.com/jolt-lang/jolt), both as a library and from the command line, with
+SQLite and PostgreSQL. Use [jolt-lang/db](https://github.com/jolt-lang/db) in place of next.jdbc and
+[jolt-lang/logging](https://github.com/jolt-lang/logging) in place of tools.logging:
+
+```clojure
+{:deps {migratus/migratus         {:mvn/version "<VERSION>"
+                                   :exclusions  [com.github.seancorfield/next.jdbc]}
+        io.github.jolt-lang/db    {:git/url "https://github.com/jolt-lang/db"
+                                   :git/tag "v0.7.1" :git/sha "cae02f8"}
+        org.clojure/tools.logging {:git/url "https://github.com/jolt-lang/logging"
+                                   :git/tag "v0.0.3" :git/sha "35b7313"}}}
+```
+
+The database is given as a `:connection-uri`, e.g. `{:connection-uri "sqlite:app.db"}` or
+`{:connection-uri "postgres://user:password@localhost:5432/app"}`.
 
 #### Running as native image (Postgres only)
 
@@ -388,13 +447,13 @@ Migratus is configured via a configuration map that you pass in as its first par
 
 To run migrations against a database use a :store of :database, and specify the database connection configuration in the :db key of the configuration map.
 
-* `:migration-dir` - directory where migration files are found
+* `:migration-dir` - directory where migration files are found, on the classpath or in the `:parent-migration-dir`. Can be an absolute path.
 * `:parent-migration-dir` - directory that contains the `:migration-dir`, defaults to `resources/`. When it's specified, the `:migration-dir` is looked for there before the classpath, and that's where `create` puts new migrations. Useful for e.g. a separate set of migrations for tests.
 * `:exclude-scripts` - a collection of globs for the scripts that will be excluded from migrations. They're matched against both the file name and the path relative to the `:migration-dir`, e.g. `["*.clj" "scripts/**"]`
 * `:db` - One of `java.sql.Connection` or `javax.sql.DataSource` instance (see [Alternative Setup](#alternative-setup)) or a `next.jdbc` database spec. See next.jdbc docs for the version you are using: https://cljdoc.org/d/com.github.seancorfield/next.jdbc/1.2.780/api/next.jdbc#get-datasource
 * `:command-separator` - the separator will be used to split the commands within each transaction when specified
 * `:expect-results?` - allows comparing migration query results using the `-- expect n` comment
-* `:tx-handles-ddl?` -  skips the automatic down that occurs on exception
+* `:tx-handles-ddl?` -  skips the automatic down that occurs on exception. That down runs whatever the reason for the exception, so if a migration outside of a transaction fails since the table it creates exists already, e.g. because of a wrong `:migration-table-name`, that table gets dropped.
 * `:init-script` -  string pointing to a script that should be run when the database is initialized
 * `:init-in-transaction?` - defaults to true, but some databases do not support schema initialization in a transaction
 * `:migration-table-name` - string specifying a custom name for the migration table, defaults to `schema_migrations`
@@ -454,6 +513,7 @@ This is intended for use with http://2ndquadrant.com/en/resources/pglogical/ and
    | `migratus.core/up`                        | Run `up` for the specified migration ids. Will skip any migration that is already up.                                                              |
    | `migratus.core/down`                      | Run `down` for the specified migration ids. Will skip any migration that is already down. 
    | `migratus.core/reset`                 | Reset the database by down-ing all migrations successfully applied, then up-ing all migrations.
+   | `migratus.core/migration-status`          | Returns all migrations along with whether they're applied, pending, not to be applied until later, or missing from the migration directory.        |
    | `migratus.core/pending-list`              | Returns a list of pending migrations.                                                                                                              |
    | `migratus.core/migrate-until-just-before` | Run `up` for for any pending migrations which precede the given migration id (good for testing migrations).                                        |
    | `migratus.core/squashing-list`            | Takes from-id and to-id as inputs (both inclusive) and returns the list of migrations to be squashed. 

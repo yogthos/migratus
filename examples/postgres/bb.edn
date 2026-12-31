@@ -1,0 +1,3 @@
+{:tasks
+ {migratus {:doc  "Runs a migratus command, e.g. bb migratus status"
+            :task (apply clojure "-M:migratus" *command-line-args*)}}}

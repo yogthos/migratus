@@ -34,7 +34,7 @@
     date.")
   (completed [this]
     "Seq of applied migrations in descending order of applied
-      date.")
+      date. Repeatable ones have a :checksum.")
   (migrate-up [this migration]
     "Run and record an up migration")
   (migrate-down [this migration]
@@ -55,7 +55,8 @@
     "Calls (f) inside a single transaction spanning the whole batch of
     migrations f runs. f takes no arguments.")
   (connect [this]
-    "Opens resources necessary to run migrations against the store.")
+    "Opens resources necessary to run migrations against the store. Returns
+    the store, throws if that fails.")
   (disconnect [this]
     "Frees resources necessary to run migrations against the store."))
 

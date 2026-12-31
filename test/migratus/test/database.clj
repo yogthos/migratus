@@ -1013,3 +1013,18 @@
         (is (empty? (completed-ids-in-db config)))
         (doseq [id [20200101000001 20200101000002]]
           (is (not (local-table-exists? config (str "t" id)))))))))
+
+(deftest squash-range-with-a-repeatable-migration
+  (with-temp-root "squash-repeatable"
+    (fn [root]
+      (let [{:keys [config mig-dir]} (make-issue-config root "migs")]
+        (doseq [id [1 3]]
+          (write-migration! mig-dir id (str "m" id)
+                            (str "CREATE TABLE m" id "(id BIGINT);") (str "DROP TABLE m" id ";")))
+        (write-file! (io/file mig-dir "2-r.up.sql") "-- :repeatable\nDELETE FROM m1;")
+        (core/migrate config)
+        (is (= ["m1" "m3"] (core/squashing-list config 1 3)))
+        (core/create-squash config 1 3 "squashed")
+        (core/squash-between config 1 3 "squashed")
+        (is (= #{"r" "squashed"} (set (map proto/name (mig/list-migrations config)))))
+        (is (= [] (core/pending-list config)))))))

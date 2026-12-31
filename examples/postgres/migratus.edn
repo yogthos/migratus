@@ -1,0 +1,8 @@
+{:store         :database
+ :migration-dir "migrations"
+ :db            {:dbtype   "postgresql"
+                 :host     "localhost"
+                 :port     5432
+                 :dbname   "migratus_example_db"
+                 :user     "postgres"
+                 :password "migrate-me"}}

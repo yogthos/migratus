@@ -20,6 +20,28 @@
          (censor-password {:password "1234" :user "user"
                            :connection-uri "jdbc:postgresql://fake.example.org/my_dev?user=my_user&password=thisIsNot123ARealPass"}))))
 
+(deftest test-censor-jdbc-url
+  (is (= {:jdbcUrl "uri-censored" :password "1<censored>" :user "user"}
+         (censor-password {:password "1234" :user "user"
+                           :jdbcUrl "jdbc:postgresql://fake.example.org/my_dev?user=my_user&password=thisIsNot123ARealPass"}))))
+
+(deftest test-find-migration-dir
+  (let [expected (.getAbsoluteFile (io/file "test/migrations"))]
+    (testing "returns nil for a relative path that does not exist"
+      (is (nil? (find-migration-dir "migration-dir-does-not-exist"))))
+    (testing "finds a directory on the classpath"
+      (is (= expected (.getAbsoluteFile ^java.io.File (find-migration-dir "migrations")))))
+    (testing "finds a directory relative to the working directory"
+      (is (= expected (.getAbsoluteFile ^java.io.File (find-migration-dir "test/migrations")))))
+    (testing "finds a directory by its absolute path"
+      (is (= expected (find-migration-dir (str expected))))
+      (is (= expected (find-migration-dir-for-config {:migration-dir (str expected)
+                                                      :parent-migration-dir "test"})
+             (.getAbsoluteFile (io/file (str expected "/"))))))
+    (testing "throws for an absolute path that does not exist"
+      (is (thrown? IllegalStateException
+                   (find-migration-dir (str expected "-does-not-exist")))))))
+
 (deftest test-jar-name
   (is (nil? (jar-name nil)))
   (testing "handles file prefix"

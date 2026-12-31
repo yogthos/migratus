@@ -151,10 +151,23 @@
       (jar-file url)
       (File. (URLDecoder/decode (.getFile url) "UTF-8")))))
 
+(defn migration-dir-in
+  "The file for dir in parent-dir, or for dir itself if that's an absolute path."
+  ^File [parent-dir dir]
+  (let [migration-dir (io/file dir)]
+    (if (.isAbsolute migration-dir)
+      migration-dir
+      (io/file parent-dir migration-dir))))
+
 (defn- existing-migration-dir [parent-dir dir]
-  (let [migration-dir (io/file parent-dir dir)]
-    (when (.exists migration-dir)
-      migration-dir)))
+  (let [migration-dir (migration-dir-in parent-dir dir)]
+    (cond
+      (.exists migration-dir)
+      migration-dir
+
+      ;; there's nowhere else to look for it
+      (.isAbsolute (io/file dir))
+      (throw (IllegalStateException. (str "Could not find migrations dir " dir))))))
 
 (defn find-migration-dir
   "Finds the given directory on the classpath. For backward
@@ -162,7 +175,7 @@
   using the Context ClassLoader like Clojure's compiler.
   If classloaders return nothing try to find it on a filesystem.
   When explicit-parent? is true, parent-dir/dir is checked before the
-  classpath."
+  classpath. Throws if dir is an absolute path that doesn't exist."
   ([^String dir]
    (or (find-migration-dir (ClassLoader/getSystemClassLoader) default-migration-parent dir)
        (-> (Thread/currentThread)
@@ -217,7 +230,7 @@
     "uri-censored"))
 
 (defmethod censor-password :default
-  [{:keys [password connection-uri] :as db-spec}]
+  [{:keys [password connection-uri jdbcUrl] :as db-spec}]
   (let [password-map
         (if (empty? password)
           nil
@@ -229,5 +242,8 @@
         (if (empty? connection-uri)
           nil
           ;; Censor entire uri instead of trying to parse out and replace only a possible password parameter
-          {:connection-uri "uri-censored"})]
-    (merge db-spec password-map uri-map)))
+          {:connection-uri "uri-censored"})
+        jdbc-url-map
+        (when-not (empty? jdbcUrl)
+          {:jdbcUrl "uri-censored"})]
+    (merge db-spec password-map uri-map jdbc-url-map)))

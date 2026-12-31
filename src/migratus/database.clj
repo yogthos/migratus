@@ -481,8 +481,8 @@
     (->> (sql/query t-con
                     [(str "select * from " table-name " where id != " reserved-id)]
                     {:builder-fn rs/as-unqualified-lower-maps})
-         (remove repeatable-row?)
-         (map #(dissoc % :checksum))
+         ;; coerce: some drivers return BIGINT as e.g. BigDecimal
+         (map #(if (repeatable-row? %) (update % :checksum long) (dissoc % :checksum)))
          sort-completed-rows
          (vec))))
 
@@ -671,7 +671,8 @@
     (reset! connection (connect* (:db config)))
     (init-schema! @connection
                   (migration-table-name config)
-                  (sql-mig/wrap-modify-sql-fn (:modify-sql-fn config))))
+                  (sql-mig/wrap-modify-sql-fn (:modify-sql-fn config)))
+    this)
   (disconnect [this]
     (disconnect* @connection config)
     (reset! connection nil))
