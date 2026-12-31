@@ -1,5 +1,5 @@
 (ns migratus.migrations
-  "Namespace to handle migrations stored on filesystem, as files."
+  "Handles migrations stored on the filesystem or in a jar, as files."
   (:require
     [clojure.java.io :as io]
     [clojure.string :as str]
@@ -11,18 +11,17 @@
     [migratus.utils :as utils])
   (:import
     [java.io File StringWriter]
-    [java.util Date TimeZone]
+    java.time.Instant
     [java.util.jar JarEntry JarFile]
-    java.text.SimpleDateFormat
     java.util.regex.Pattern))
 
 (defn ->kebab-case
-  "Convert a string to kebab case.
+  "Converts a string to kebab case:
 
-   - convert CamelCase to camel-case
-   - replace multiple white spaces with a single dash
-   - replace underscores with dash
-   - converts to lower case"
+   - CamelCase to camel-case
+   - each run of whitespace to a single dash
+   - underscores to dashes
+   - upper case to lower case"
   [s]
   (-> (reduce
         (fn [s c]
@@ -37,22 +36,7 @@
       (.replaceAll "_" "-")
       (.toLowerCase)))
 
-(comment
-
-  (->kebab-case "hello    javaMigrations2")
-  ;; => "hello-java-migrations2"
-  )
-
-(defn- timestamp
-  "Return the current date and time as a string timestamp at UTC."
-  []
-  (let [fmt (doto (SimpleDateFormat. "yyyyMMddHHmmss ")
-              (.setTimeZone (TimeZone/getTimeZone "UTC")))]
-    (.format fmt (Date.))))
-
-(defn parse-migration-id
-  "Parse migration id as a java.lang.Long."
-  [id]
+(defn parse-migration-id [id]
   (try
     (Long/parseLong id)
     (catch Exception e
@@ -85,65 +69,54 @@
             (str migration-file-pattern)))
 
 (defn migration-map
-  [[id name exts] content properties]
-  (assoc-in {}
-            (concat [id name] (map keyword (reverse exts)))
-            (if properties
-              (props/inject-properties properties content)
-              content)))
+  [[id mig-name exts] content properties]
+  (let [content  (if properties
+                   (props/inject-properties properties content)
+                   content)
+        mig-type (keyword (last exts))
+        payload  (if (= 1 (count exts))
+                   content
+                   {(keyword (first exts)) content})]
+    {id {mig-name {mig-type payload}}}))
+
+(defn- relative-file-path
+  [^File root ^File f]
+  (utils/normalize-path
+    (str (.relativize (.toPath (.getAbsoluteFile root))
+                      (.toPath (.getAbsoluteFile f))))))
 
 (defn find-migration-files
-  "Looks for all migration files in 'migration-dir' path.
-   Excludes from results the migrations that match globs in 'exclude-scripts'
+  "Finds the migration files in migration-dir, a File, other than those that match
+   a glob in exclude-scripts. Returns a seq of maps, one for each file, that can
+   be merged into one of all migrations:
 
-   Parses the file names according to migratus rules.
-   Returns a sequence of maps.
-   Each map represents a single migration file.
-
-   A migration map has a single key - migration id as string.
-   The value is a map with migration name as key and
-   a another map as value representing the migration.
-
-   Example of structure:
-   { <migration-id>
-      { <migration-name>
-        {:sql {:up <contents> }    }}}
-   "
-  ;; ieugen: I wonder why we have to realize the migrations in memory
-  ;; The store could be enhanced to support a fetch-migration call to fetch the contents.
-  ;; Most of the time we are dealing with metdata.
-  ;; We need the migration body only when we apply it.
+   {<migration id> {<migration name> {:sql {:up <contents>}}}}"
   [migration-dir exclude-scripts properties]
   (log/debug "Looking for migrations in" migration-dir)
-  (let [migration-dir (io/as-file migration-dir)]
-    (->> (for [f (filter (fn [^File f] (.isFile f))
-                         (file-seq migration-dir))
-               :let [file-name (.getName ^File f)]
-               :when (not (utils/script-excluded? file-name migration-dir exclude-scripts))]
-           (if-let [mig (parse-name file-name)]
-             (migration-map mig (slurp f) properties)
-             (warn-on-invalid-migration file-name)))
-         (remove nil?))))
+  (->> (for [f (filter (fn [^File f] (.isFile f))
+                       (file-seq migration-dir))
+             :let [file-name (.getName ^File f)
+                   relative-path (relative-file-path migration-dir f)]
+             :when (not (utils/script-excluded? relative-path migration-dir exclude-scripts))]
+         (if-let [mig (parse-name file-name)]
+           (migration-map mig (slurp f) properties)
+           (warn-on-invalid-migration file-name)))
+       (remove nil?)))
 
-(comment
-
-  (take 2 (find-migration-files "test/migrations" nil nil))
-
-  )
 
 (defn find-migration-resources
-  "Looks for migration files in classpath and java jar archives.
-   Returns a sequence of migrations similar to find-migration-files fn."
+  "Like find-migration-files, for the migrations under dir in a JarFile."
   [dir jar exclude-scripts properties]
   (log/debug "Looking for migrations in" dir jar)
   (->> (for [entry (enumeration-seq (.entries ^JarFile jar))
              :when (.matches (.getName ^JarEntry entry)
                              (str "^" (Pattern/quote dir) ".+"))
-             :let [entry-name       (.replaceAll (.getName ^JarEntry entry) dir "")
+             :let [entry-name       (subs (.getName ^JarEntry entry) (count dir))
+                   relative-path    (utils/normalize-path entry-name)
                    last-slash-index (str/last-index-of entry-name "/")
                    file-name        (subs entry-name (if-not last-slash-index 0
                                                                               (+ 1 last-slash-index)))]
-             :when (not (utils/script-excluded? file-name jar exclude-scripts))]
+             :when (not (utils/script-excluded? relative-path jar exclude-scripts))]
          (if-let [mig (parse-name file-name)]
            (let [w (StringWriter.)]
              (io/copy (.getInputStream ^JarFile jar entry) w)
@@ -151,37 +124,58 @@
            (warn-on-invalid-migration file-name)))
        (remove nil?)))
 
-(defn read-migrations
-  "Looks for migrations files accessible and return a sequence.
-   Reads the migration contents as string in memory.
-   See find-migration-files for a descriptin of the format."
-  [dir exclude-scripts properties]
-  (when-let [migration-dir (utils/find-migration-dir dir)]
+(defn- read-migrations-from-location [migration-dir dir exclude-scripts properties]
+  (when migration-dir
     (if (instance? File migration-dir)
       (find-migration-files migration-dir exclude-scripts properties)
       (find-migration-resources dir migration-dir exclude-scripts properties))))
 
+(defn read-migrations
+  ([dir exclude-scripts properties]
+   (read-migrations-from-location (utils/find-migration-dir dir)
+                                  dir exclude-scripts properties))
+  ([dir exclude-scripts properties config]
+   (read-migrations-from-location (utils/find-migration-dir-for-config
+                                    (assoc config :migration-dir dir))
+                                  dir exclude-scripts properties)))
+
 (defn find-migrations*
-  [dir exclude-scripts properties]
-  (->> (read-migrations (utils/ensure-trailing-slash dir) exclude-scripts properties)
-       (apply utils/deep-merge)))
+  ([dir exclude-scripts properties]
+   (->> (read-migrations (utils/ensure-trailing-slash dir) exclude-scripts properties)
+        (apply utils/deep-merge)))
+  ([dir exclude-scripts properties config]
+   (->> (read-migrations (utils/ensure-trailing-slash dir) exclude-scripts properties config)
+        (apply utils/deep-merge))))
 
 (defn find-migrations
-  [dir exclude-scripts properties]
-  (let [dirs (if (string? dir) [dir] dir)
-        fm (fn [d] (find-migrations* d exclude-scripts properties))]
-    (into {} (map fm) dirs)))
+  ([dir exclude-scripts properties]
+   (let [dirs (if (string? dir) [dir] dir)
+         fm (fn [d] (find-migrations* d exclude-scripts properties))]
+     (into {} (map fm) dirs)))
+  ([dir exclude-scripts properties config]
+   (let [dirs (if (string? dir) [dir] dir)
+         fm (fn [d] (find-migrations* d exclude-scripts properties
+                                      (assoc config :migration-dir d)))]
+     (into {} (map fm) dirs))))
 
 (defn find-or-create-migration-dir
-  "Checks the migration directory exists.
-   Creates it and the parent directories if it does not exist."
-  ([dir] (find-or-create-migration-dir utils/default-migration-parent dir))
+  "Returns the migration directory. Creates it, along with its parents, if it
+   does not exist."
+  ([dir] (find-or-create-migration-dir utils/default-migration-parent dir false))
   ([parent-dir dir]
-   (if-let [migration-dir (utils/find-migration-dir dir)]
+   (find-or-create-migration-dir parent-dir dir
+                                 (not= parent-dir utils/default-migration-parent)))
+  ([parent-dir dir explicit-parent?]
+   (if-let [migration-dir (when-not (or explicit-parent? (.isAbsolute (io/file dir)))
+                            (or (utils/find-migration-dir
+                                  (ClassLoader/getSystemClassLoader) parent-dir dir)
+                                (utils/find-migration-dir
+                                  (.getContextClassLoader (Thread/currentThread)) parent-dir dir)))]
      migration-dir
 
-     ;; Couldn't find the migration dir, create it
-     (let [new-migration-dir (io/file parent-dir dir)]
+     ;; Couldn't find the migration dir, or it has to be in parent-dir: create
+     ;; it there unless it exists
+     (let [new-migration-dir (utils/migration-dir-in parent-dir dir)]
        (io/make-parents new-migration-dir ".")
        new-migration-dir))))
 
@@ -206,48 +200,111 @@
     (throw (Exception. (str "Invalid migration id: " id)))))
 
 (defn list-migrations
-  "Find all migrations and return a sequence of Migration instances"
+  "Finds all migrations and returns a seq of Migration instances."
   [config]
   (doall
     (for [[id mig] (find-migrations (utils/get-migration-dir config)
                                     (utils/get-exclude-scripts config)
-                                    (props/load-properties config))]
+                                    (props/load-properties config)
+                                    config)]
       (make-migration config id mig))))
 
-(defn create
-  "Create a migration file given a configuration, a name and migration type.
-   Resolves the absolute file name.
-   Returns the migration file name as string.
+(defn- validate-create-options!
+  [opts]
+  (when-not (map? opts)
+    (throw (IllegalArgumentException.
+             (str "Migration create options must be a map, got " (pr-str opts)))))
+  (let [unknown (remove #{:timestamp :future-days} (keys opts))]
+    (when (seq unknown)
+      (throw (IllegalArgumentException.
+               (str "Unknown migration create options: " (pr-str (vec unknown))))))))
 
-   Migrations are created in migration-dir.
-   If migration-dir does not exist, it will be created. "
-  [config name migration-type]
-  (let [migration-dir  (find-or-create-migration-dir
-                        (utils/get-parent-migration-dir config)
-                        (utils/get-migration-dir config))
-        migration-name (->kebab-case (str (timestamp) name))]
-    (doall
-     (for [mig-file (proto/migration-files* migration-type migration-name)]
-       (let [file (io/file migration-dir mig-file)
-             file (.getAbsoluteFile file)]
-         (.createNewFile file)
-         (.getName (io/file migration-dir mig-file)))))))
+(defn- timestamp-from-option [value]
+  (cond
+    (and (instance? Instant value)
+         (utils/valid-timestamp? (utils/format-timestamp value)))
+    (utils/format-timestamp value)
+
+    (and (or (string? value) (integer? value))
+         (utils/valid-timestamp? (str value)))
+    (str value)
+
+    :else
+    (throw (IllegalArgumentException.
+             (str "Invalid migration timestamp: " (pr-str value))))))
+
+(def ^:private max-future-days
+  "A thousand years. A timestamp past the year 9999 has more than fourteen digits."
+  365000)
+
+(defn- create-timestamp [opts]
+  (validate-create-options! opts)
+  (let [days (:future-days opts)
+        timestamp (:timestamp opts)]
+    (when (and (some? days) (some? timestamp))
+      (throw (IllegalArgumentException.
+               "Specify either :timestamp or :future-days, not both")))
+    (cond
+      (some? days)
+      (do
+        (when-not (and (integer? days) (<= 0 days max-future-days))
+          (throw (IllegalArgumentException.
+                   (str "Invalid :future-days: " (pr-str days)))))
+        (utils/format-timestamp
+          (.plusSeconds (utils/now) (* (long days) 24 60 60))))
+
+      (some? timestamp)
+      (timestamp-from-option timestamp)
+
+      :else
+      (utils/timestamp))))
+
+(defn create
+  "Creates the files for a new migration in the migration directory, which is
+   created as well if it does not exist. Returns the names of the files.
+   See migratus.core/create for opts."
+  ([config name migration-type]
+   (create config name migration-type {}))
+  ([config name migration-type opts]
+   (let [stamp         (create-timestamp (or opts {}))
+         migration-dir (find-or-create-migration-dir
+                         (utils/get-parent-migration-dir config)
+                         (utils/get-migration-dir config)
+                         (some? (:parent-migration-dir config)))
+         migration-name (->kebab-case (str stamp "-" name))]
+     (doall
+      (for [mig-file (proto/migration-files* migration-type migration-name)]
+        (let [file (io/file migration-dir mig-file)]
+          (.createNewFile file)
+          (.getName file)))))))
 
 (defn create-squash [config id name migration-type ups downs]
   (let [migration-dir  (find-or-create-migration-dir
                         (utils/get-parent-migration-dir config)
-                        (utils/get-migration-dir config))
+                        (utils/get-migration-dir config)
+                        (some? (:parent-migration-dir config)))
         migration-name (->kebab-case (str id "-" name))]
     (proto/squash-migration-files* migration-type migration-dir migration-name ups downs)))
 
+(defn- delete-migration-files
+  "Deletes the files for which (delete? id name) returns true."
+  [config delete?]
+  (when-let [migration-dir (utils/find-migration-dir-for-config config)]
+    (when (instance? File migration-dir)
+      (doseq [^File f (file-seq migration-dir)
+              :let [[_ id mig-name] (re-matches migration-file-pattern (.getName f))]
+              :when (and id (delete? (parse-migration-id id) mig-name))]
+        (.delete f)))))
+
 (defn destroy
-  "Delete both files associated with a migration (up and down).
-   Migration is identified by name."
+  "Deletes the files, both up and down, of the migrations with the given name."
   [config name]
-  (let [migration-dir  (utils/find-migration-dir
-                        (utils/get-migration-dir config))
-        migration-name (->kebab-case name)
-        pattern        (re-pattern (str "[\\d]*-" migration-name "\\..*"))
-        migrations     (file-seq migration-dir)]
-    (doseq [f (filter #(re-find pattern (.getName ^File %)) migrations)]
-      (.delete ^File f))))
+  (let [names (hash-set name (->kebab-case name))]
+    (delete-migration-files config (fn [_id mig-name] (contains? names mig-name)))))
+
+(defn destroy-ids
+  "Deletes the files of the migrations with the given ids. Unlike an id, a name
+   can be shared by several migrations."
+  [config ids]
+  (let [ids (set ids)]
+    (delete-migration-files config (fn [id _mig-name] (contains? ids id)))))

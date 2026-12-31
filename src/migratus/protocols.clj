@@ -22,6 +22,9 @@
   (up [this config] "Bring this migration up.")
   (down [this config] "Bring this migration down."))
 
+(defprotocol RepeatableMigration
+  (checksum [this] "Checksum of up migration"))
+
 (defprotocol Store
   (config [this])
   (init [this]
@@ -31,22 +34,46 @@
     date.")
   (completed [this]
     "Seq of applied migrations in descending order of applied
-      date.")
+      date. Repeatable ones have a :checksum.")
   (migrate-up [this migration]
     "Run and record an up migration")
   (migrate-down [this migration]
     "Run and record a down migration")
   (squash [this ids name]
     "Squash a batch of migrations into a single migration")
+  ;; The following are only called when the corresponding feature is used, so
+  ;; stores that don't support repeatable migrations or
+  ;; :migrate-in-transaction? can leave them unimplemented.
+  (repeatable-checksums [this]
+    "Map of repeatable migration name to the checksum that was last applied.")
+  (migrate-repeatable-up [this name checksum migration]
+    "Run a repeatable migration and record its name and checksum.")
+  (clear-repeatable-checksums [this]
+    "Forget the recorded checksums of all repeatable migrations, so that they
+    are all re-applied by the next migrate.")
+  (execute-in-tx [this f]
+    "Calls (f) inside a single transaction spanning the whole batch of
+    migrations f runs. f takes no arguments.")
   (connect [this]
-    "Opens resources necessary to run migrations against the store.
-     Returns the store on sucess so we can participate in with-open.
-     Throws exception on failure.")
+    "Opens resources necessary to run migrations against the store. Returns
+    the store, throws if that fails.")
   (disconnect [this]
-    "Frees resources necessary to run migrations against the store.")
-  (close [this]
-    "Frees resources necessary to run migrations against the store.
-     Allow store to work with with-open."))
+    "Frees resources necessary to run migrations against the store."))
+
+(defprotocol MigrationRunStore
+  "Optional capability for stores that persist which migrations were applied
+  by each migrate invocation, needed for rollback-last-run. Only used by a
+  migrate that has regular migrations to apply."
+  (ensure-run-tracking [this]
+    "Prepares any storage used to track migrate runs. Idempotent.")
+  (start-run [this]
+    "Returns the id for a new migrate run, higher than that of any earlier one.
+    A run only becomes the most recent one once a migration is applied in it.")
+  (migrate-up-in-run [this migration run-id]
+    "Run and record an up migration as part of run-id.")
+  (last-run-ids [this]
+    "Seq of completed regular migration ids applied by the most recent migrate
+    run, in descending application order."))
 
 (defmulti make-store :store)
 

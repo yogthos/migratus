@@ -1,6 +1,6 @@
 # Migratus
 
-[![CircleCI](https://dl.circleci.com/status-badge/img/gh/yogthos/migratus/tree/master.svg?style=svg)](https://dl.circleci.com/status-badge/redirect/gh/yogthos/migratus/tree/master)
+[![tests](https://github.com/yogthos/migratus/actions/workflows/test.yml/badge.svg)](https://github.com/yogthos/migratus/actions/workflows/test.yml)
 
 ![MIGRATE ALL THE THINGS!](https://cdn.rawgit.com/yogthos/migratus/master/migrate.png)
 
@@ -60,6 +60,11 @@ This is necessary because JDBC does not have a method that allows you to
 send multiple SQL commands for execution.  Migratus will split your
 commands, and attempt to execute them inside of a transaction.
 
+`--` comments are removed before the SQL is sent to the database, and so are
+block comments that follow the last semicolon. String literals, quoted
+identifiers, and PostgreSQL's dollar-quoted function bodies are left as they
+are.
+
 Note that some databases, such as MySQL, do not support transactional DDL
 commands. If you're working with such a database then it will not be able
 to rollback all the DDL statements that were applied in case a statement
@@ -74,6 +79,15 @@ of the migration file:
 
 ```sql
 -- :disable-transaction
+```
+
+This can be combined with `-- :repeatable` (see [Repeatable Migrations](#repeatable-migrations)) —
+put each marker on its own leading `--` comment line, in either order:
+
+```sql
+-- :repeatable
+-- :disable-transaction
+CREATE INDEX CONCURRENTLY ...
 ```
 
 ### Running Functions in Migrations
@@ -130,26 +144,14 @@ The environment variable associated with the `database.table` key will replace `
 
 ### Setup
 
-Migratus can be used as a library in your project or as a CLI tool.
-There is also an option (from a third party) to run a migratus as native binary - for PostgreSQL only.
+Migratus can be used as a library in your project, or [from the command line](#using-migratus-from-the-command-line).
+There is also a third party option to run it as a native binary, for PostgreSQL only.
 
-#### Using Migratus as a library in your project
+#### Using Migratus as a library
 
 - Add Migratus as a dependency to your `project.clj`
 ```clojure
 :dependencies [[migratus <VERSION>]]
-```
-
-There are hidden dependencies on slf4j inside migratus, so to avoid errors or silent failures you'll need to also add
-
-```clojure
-[org.slf4j/slf4j-log4j12 <VERSION>]
-```
-
-or if you're using Timbre
-
-```clojure
-[com.fzakaria/slf4j-timbre <VERSION>]
 ```
 
 Next, create a namespace to manage the migrations:
@@ -219,13 +221,59 @@ It is possible to pass a `java.sql.Connection` or `javax.sql.DataSource` in plac
 (def config {:db {:datasource (hk/make-datasource datasource-options)}})
 ```
 
-#### Using migratus as a command line (cli) tool
+#### Using Migratus from the command line
 
-Migratus exposes a CLI interface via `migratus.cli` namespace.
-It uses [tools.cli](https://github.com/clojure/tools.cli) for argument parsing.
+The `migratus.cli` namespace has a `-main` function. With an alias such as this one in `deps.edn`, along with
+the driver for your database:
 
+```clojure
+:aliases {:migratus {:extra-deps {migratus/migratus         {:mvn/version "<VERSION>"}
+                                  org.postgresql/postgresql {:mvn/version "<VERSION>"}}
+                     :main-opts  ["-m" "migratus.cli"]}}
+```
 
+it can be run like this:
 
+```shell
+clojure -M:migratus status                # all migrations, and whether they're applied
+clojure -M:migratus list --applied        # or --pending, --available; --format plain, edn or json
+clojure -M:migratus create create-user
+clojure -M:migratus migrate               # --until-just-before ID
+clojure -M:migratus rollback              # --steps N, --last-run, --until-just-after ID
+clojure -M:migratus up 20111206154000
+clojure -M:migratus down 20111206154000
+clojure -M:migratus --help                # migrate --help etc. for the options of a command
+```
+
+The [configuration](#configuration) is merged from these sources, the later ones taking precedence:
+
+1. The file `migratus.edn`, or the one given as `--config-file NAME` or `--config NAME`.
+2. Environment variables: `MIGRATUS_CONFIG` for the whole configuration, or `MIGRATUS_STORE`,
+   `MIGRATUS_MIGRATION_DIR`, `MIGRATUS_DB_SPEC`, `MIGRATUS_TABLE_NAME` and `MIGRATUS_INIT_IN_TRANSACTION`
+   for parts of it. `MIGRATUS_CONFIG` and `MIGRATUS_DB_SPEC` are EDN maps.
+3. An EDN map given as `--config`, e.g. `--config '{:migration-table-name "foo_bar"}'`.
+
+These come before the command: `clojure -M:migratus --config-file dev.edn migrate`.
+
+See [examples/postgres](examples/postgres) for a complete project.
+
+#### Using Migratus with Jolt
+
+Migratus runs on [Jolt](https://github.com/jolt-lang/jolt), both as a library and from the command line, with
+SQLite and PostgreSQL. Use [jolt-lang/db](https://github.com/jolt-lang/db) in place of next.jdbc and
+[jolt-lang/logging](https://github.com/jolt-lang/logging) in place of tools.logging:
+
+```clojure
+{:deps {migratus/migratus         {:mvn/version "<VERSION>"
+                                   :exclusions  [com.github.seancorfield/next.jdbc]}
+        io.github.jolt-lang/db    {:git/url "https://github.com/jolt-lang/db"
+                                   :git/tag "v0.7.1" :git/sha "cae02f8"}
+        org.clojure/tools.logging {:git/url "https://github.com/jolt-lang/logging"
+                                   :git/tag "v0.0.3" :git/sha "35b7313"}}}
+```
+
+The database is given as a `:connection-uri`, e.g. `{:connection-uri "sqlite:app.db"}` or
+`{:connection-uri "postgres://user:password@localhost:5432/app"}`.
 
 #### Running as native image (Postgres only)
 
@@ -247,6 +295,58 @@ This will result with up/down migration files being created prefixed with the cu
 20150701134958-create-user.up.sql
 20150701134958-create-user.down.sql
 ```
+
+#### Future migrations
+
+A migration can be created now to be applied later, e.g. to drop a column once nothing uses it anymore:
+
+```clojure
+;; 30 days from now
+(migratus/create config "drop-old-column" :sql {:future-days 30})
+;; at a given time, in UTC: yyyyMMddHHmmss, or a java.time.Instant
+(migratus/create config "drop-old-column" :sql {:timestamp "20300101000000"})
+```
+
+`migrate` skips a migration for as long as its id is a timestamp that's in the future. `pending-list` does
+list it, and `up` applies it regardless. This doesn't affect ids that aren't fourteen-digit timestamps, or
+repeatable migrations.
+
+## Repeatable Migrations
+
+Some database objects, such as triggers, views, and stored procedures, are easier to maintain as a
+"living" definition that's simply re-applied whenever it changes, rather than as an append-only
+series of versioned up/down scripts. Migratus supports this with **repeatable migrations**.
+
+A repeatable migration is a regular SQL or EDN migration file, marked by an in-content flag rather
+than anything in the file name (so upgrading can never reinterpret a pre-existing migration just
+because of what it happens to be named):
+
+- SQL: the `.up.sql` file's first line is `-- :repeatable`.
+- EDN: the migration map has `:repeatable? true`.
+
+`migratus/create` only ever creates a plain migration — add the marker yourself once the files
+exist, e.g. after `(migratus/create config "create-trigger-quux")`, edit
+`...-create-trigger-quux.up.sql` to start with `-- :repeatable`. You can delete the generated
+`.down.sql` file, since there's no meaningful down for a repeatable migration (see below).
+
+Unlike regular migrations, a repeatable migration doesn't run once and get marked complete forever.
+Instead, Migratus tracks a checksum of its contents: every time you run `migrate`, each repeatable
+migration whose current checksum differs from (or has never matched) what's recorded in the
+migration table is re-run. Repeatable migrations always run *after* all regular pending migrations
+in the same `migrate`/`up` call, so they can safely depend on schema changes made earlier in the
+same batch — which is also why they pair well with `:migrate-in-transaction?` (see
+[Configuration](#configuration)): if a repeatable migration depends on a table created earlier in
+the batch, running the whole batch in one transaction means either all of it lands, or none of it
+does.
+
+A repeatable migration only has an `up` — there's no meaningful "down" for a definition that's
+just re-applied, so make the `up` script idempotent (e.g. `CREATE OR REPLACE FUNCTION ...`,
+`DROP TRIGGER IF EXISTS ... ; CREATE TRIGGER ...`). `rollback` and `down` leave repeatable
+migrations alone, while `reset` re-applies all of them after re-running the regular migrations.
+
+Checksums are stored in a `checksum` column of the migration table. For migration tables created
+by earlier versions of Migratus, the column is added the first time a repeatable migration is
+applied, so projects that don't use repeatable migrations see no change to their migration table.
 
 ## Code-based Migrations
 
@@ -347,15 +447,19 @@ Migratus is configured via a configuration map that you pass in as its first par
 
 To run migrations against a database use a :store of :database, and specify the database connection configuration in the :db key of the configuration map.
 
-* `:migration-dir` - directory where migration files are found
-* `:exclude-scripts` - a collection of script name globs that will be excluded from migrations
-* `:db` - One of `java.sql.Connection` or `javax.sql.DataSource` instance or a `next.jdbc` database spec. See next.jdbc docs for the version you are using: https://cljdoc.org/d/com.github.seancorfield/next.jdbc/1.2.780/api/next.jdbc#get-datasource
+* `:migration-dir` - directory where migration files are found, on the classpath or in the `:parent-migration-dir`. Can be an absolute path.
+* `:parent-migration-dir` - directory that contains the `:migration-dir`, defaults to `resources/`. When it's specified, the `:migration-dir` is looked for there before the classpath, and that's where `create` puts new migrations. Useful for e.g. a separate set of migrations for tests.
+* `:exclude-scripts` - a collection of globs for the scripts that will be excluded from migrations. They're matched against both the file name and the path relative to the `:migration-dir`, e.g. `["*.clj" "scripts/**"]`
+* `:db` - One of `java.sql.Connection` or `javax.sql.DataSource` instance (see [Alternative Setup](#alternative-setup)) or a `next.jdbc` database spec. See next.jdbc docs for the version you are using: https://cljdoc.org/d/com.github.seancorfield/next.jdbc/1.2.780/api/next.jdbc#get-datasource
 * `:command-separator` - the separator will be used to split the commands within each transaction when specified
 * `:expect-results?` - allows comparing migration query results using the `-- expect n` comment
-* `:tx-handles-ddl?` -  skips the automatic down that occurs on exception
+* `:tx-handles-ddl?` -  skips the automatic down that occurs on exception. That down runs whatever the reason for the exception, so if a migration outside of a transaction fails since the table it creates exists already, e.g. because of a wrong `:migration-table-name`, that table gets dropped.
 * `:init-script` -  string pointing to a script that should be run when the database is initialized
 * `:init-in-transaction?` - defaults to true, but some databases do not support schema initialization in a transaction
 * `:migration-table-name` - string specifying a custom name for the migration table, defaults to `schema_migrations`
+* `:migrate-in-transaction?` - defaults to false. When true, all pending migrations (and any pending repeatable migrations) run inside a single transaction for the whole `migrate`/`up` call, instead of one transaction per migration. If any migration in the batch fails, the entire batch is rolled back, leaving the database exactly as it was before the call. See [Repeatable Migrations](#repeatable-migrations).
+  A migration that opts out of running inside a transaction (`-- :disable-transaction` for SQL, e.g. for `CREATE INDEX CONCURRENTLY` on PostgreSQL, or `:transaction? false` for EDN) can't be combined with `:migrate-in-transaction? true`: `migrate`/`up` will throw before opening the batch transaction (and before running any migration in the batch), naming the offending migrations. Either drop `:migrate-in-transaction?` for that run, or apply that migration separately (e.g. via `up`) outside of it.
+  Note that the rollback only covers what the database can roll back: on databases where DDL statements implicitly commit (e.g. MySQL, Oracle) schema changes made before the failing migration will persist.
 
 #### example configurations
 
@@ -391,6 +495,7 @@ See test/migrations in this repository for an example of how database migrations
 
 If you want to do some processing of the sql before it gets executed, you can provide a `:modify-sql-fn` in the config data structure to do so.
 It expects a sql-string and can return either a modified sql-string or a sequence of sql-strings.
+Strings that contain nothing but comments are not executed.
 This is intended for use with http://2ndquadrant.com/en/resources/pglogical/ and similar systems, where DDL statements need to be executed via an extension-provided function.
 
 ## Usage
@@ -402,10 +507,13 @@ This is intended for use with http://2ndquadrant.com/en/resources/pglogical/ and
    | `migratus.core/create`                    | Create a new migration with the current date.                                                                                                      |
    | `migratus.core/migrate`                   | Run `up` for any migrations that have not been run. Returns `nil` if successful, `:ignore` if the table is reserved. Supports thread cancellation. |
    | `migratus.core/rollback`                  | Run `down` for the last migration that was run.                                                                                                    |
+   | `migratus.core/rollback-steps`            | Run `down` for the last `n` migrations that were run.                                                                                              |
+   | `migratus.core/rollback-last-run`         | Run `down` for the migrations that were applied by the last `migrate` that applied any.                                                            |
    | `migratus.core/rollback-until-just-after` | Run `down` all migrations after `migration-id`. This only considers completed migrations, and will not migrate up.                                 |
    | `migratus.core/up`                        | Run `up` for the specified migration ids. Will skip any migration that is already up.                                                              |
    | `migratus.core/down`                      | Run `down` for the specified migration ids. Will skip any migration that is already down. 
    | `migratus.core/reset`                 | Reset the database by down-ing all migrations successfully applied, then up-ing all migrations.
+   | `migratus.core/migration-status`          | Returns all migrations along with whether they're applied, pending, not to be applied until later, or missing from the migration directory.        |
    | `migratus.core/pending-list`              | Returns a list of pending migrations.                                                                                                              |
    | `migratus.core/migrate-until-just-before` | Run `up` for for any pending migrations which precede the given migration id (good for testing migrations).                                        |
    | `migratus.core/squashing-list`            | Takes from-id and to-id as inputs (both inclusive) and returns the list of migrations to be squashed. 
@@ -413,6 +521,11 @@ This is intended for use with http://2ndquadrant.com/en/resources/pglogical/ and
    | `migratus.core/squash-between`           | Updates the migration table by marking the old IDs as squashed and replacing them with the new ID. No actual migration is applied, assuming they were previously applied.
 
 See the docstrings of each function for more details.
+
+What each `migrate` applied is kept, for the sake of `rollback-last-run`, in two tables next to the migration
+table: `migratus_runs_<hash>` and `migratus_run_migrations_<hash>`, where the hash is that of the
+`:migration-table-name`. They're created the first time that `migrate` has something to apply, so the database
+user needs to be permitted to create them, or to read and write them if they already exist.
 
 Migratus can also be used from leiningen if you add it as a plugin dependency.
 

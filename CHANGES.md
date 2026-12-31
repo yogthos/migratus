@@ -1,11 +1,55 @@
-### Unreleased
-* Improved CLI interface
-* Improved CLI documentation
-* Added example project
+### 1.7.0
+* fix migrations with a comment after the last semicolon failing on PostgreSQL, including block comments and `:expect-results?` migrations ([#208](https://github.com/yogthos/migratus/issues/208))
+* don't take `--` inside a string literal, quoted identifier, block comment, or dollar-quoted function body for a comment, and keep the indentation of multi-line literals
+* don't drop SQL that's on the same line as a `--;;` separator, and don't execute sections that contain only comments
+* behaviour change: throw when the migration table can't be reserved for a reason other than another instance having reserved it, such as a missing permission, a read-only connection or a failed spec, instead of returning `:ignore` without running any migrations ([#241](https://github.com/yogthos/migratus/issues/241))
+* fix migrations being ignored when `:migration-table-name` contains a slash
+* throw the error that made a migration fail on PostgreSQL, rather than "current transaction is aborted"
+* fix `:modify-sql-fn` returning several statements for the init script or the migration table
+* fix `:expect-results?` with CRLF line endings, and with `:command-separator`
+* fix `destroy` and `create-squash` also deleting migrations whose name ends with the given one, e.g. `create-foo` for `foo`, and not finding names that contain underscores or capitals
+* fix `create-squash` deleting migration files before finding out that a later one isn't applied, deleting migrations outside the range that share a name with one inside, and creating files without an id when there's nothing in the range
+* log an error rather than throw a `NullPointerException` when the init script is missing from a jar
+* fix `rollback` taking the first rather than the last migration when several have the same applied time, as on MySQL ([#248](https://github.com/yogthos/migratus/issues/248))
+* use `:parent-migration-dir` for `init`, `migrate`, `destroy` and listing migrations as well, before the classpath ([#268](https://github.com/yogthos/migratus/issues/268))
+* match `:exclude-scripts` against the path relative to the migration directory as well as the file name ([#282](https://github.com/yogthos/migratus/issues/282))
+* add `:future-days` and `:timestamp` options to `create`. Behaviour change: `migrate` skips migrations whose id is a timestamp in the future ([#243](https://github.com/yogthos/migratus/issues/243))
+* add `rollback-steps` and `rollback-last-run`, and `--steps` and `--last-run` for the `rollback` CLI command. Behaviour change: `migrate` creates two tables to keep track of what it applied ([#35](https://github.com/yogthos/migratus/issues/35))
+* fix the `--until-just-before` and `--until-just-after` CLI options throwing a `ClassCastException`
+* the CLI also takes its configuration from environment variables and from an EDN map given as `--config`, see [the README](README.md#using-migratus-from-the-command-line). Configuration files are read as plain EDN, so `#=` isn't evaluated anymore ([#240](https://github.com/yogthos/migratus/issues/240))
+* add a `status` CLI command, `migratus.core/migration-status`, and an example project for PostgreSQL ([#240](https://github.com/yogthos/migratus/issues/240))
+* fix `--help` for CLI commands. `reset --help` used to reset the database
+* fix the CLI on Jolt, and log messages running into each other on the JVM
+* allow `:migration-dir` to be an absolute path
+* fix the `list` CLI command always showing repeatable migrations as pending, printing EDN that can't be read, and failing with databases that don't return a `java.util.Date`
+* fix `squashing-list` and `create-squash` failing if there's a repeatable migration in the range
+* don't log the credentials in a `:jdbcUrl`
+* fix `:migrate-in-transaction?` not rolling back the whole batch on Jolt
+
+### 1.6.9
+* move the EDN migration body into the named fn `migratus.migration.edn/make-edn-migration`, which `make-migration* :edn` now delegates to (behaviour unchanged), so a tree-shaking build such as Jolt's can allow-list its dynamic lookup by name via `:jolt/tree-shake {:allow-dynamic [migratus.migration.edn/make-edn-migration]}` instead of replacing the namespace ([#284](https://github.com/yogthos/migratus/pull/284))
+* switch CI from CircleCI/Travis to GitHub Actions, running the suite on Clojure 1.10/1.11 across JDK 8/11/17 ([#285](https://github.com/yogthos/migratus/pull/285))
+
+### 1.6.8
+* add repeatable migrations (marked by `-- :repeatable`/`:repeatable? true` in the file content, checksum-tracked, always run last in a batch) ([#274](https://github.com/yogthos/migratus/issues/274))
+* add `:migrate-in-transaction?` to run a whole batch of pending migrations in a single transaction, rolling back the entire batch on failure ([#274](https://github.com/yogthos/migratus/issues/274))
+* the new `Store` protocol methods (`repeatable-checksums`, `migrate-repeatable-up`, `clear-repeatable-checksums`, `execute-in-tx`) are only called when the corresponding feature is used, so existing custom stores keep working unchanged
+
+### 1.6.7
+* parse init script into statements so multiple `--;;` separated statements work across JDBC drivers ([#93](https://github.com/yogthos/migratus/issues/93))
+
+### 1.6.6
+* [fix mark-not-complete to pass keyword table name](https://github.com/yogthos/migratus/pull/280)
+
+### 1.6.5
+* [handle race condition in tests](https://github.com/yogthos/migratus/pull/278)
+
+### 1.6.4
+* [Resolve reflection warnings](https://github.com/yogthos/migratus/pull/275)
 
 ### 1.6.3
 * add tools.cli to project.clj
-* 
+
 ### 1.6.2
 * add dependency for clojure.data.json, bump up next-jdbc to 1.3.955
 
