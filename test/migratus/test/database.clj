@@ -843,6 +843,20 @@
           (finally
             (proto/disconnect store)))))))
 
+(deftest migration-is-not-complete-if-its-run-cannot-be-recorded
+  (with-temp-root "run-record-failure"
+    (fn [root]
+      (let [{:keys [config mig-dir]} (make-issue-config root "migs")]
+        (write-migration! mig-dir 1 "a"
+                          "-- :disable-transaction\nCREATE TABLE a(id BIGINT);"
+                          "-- :disable-transaction\nDROP TABLE a;")
+        (with-open [conn (jdbc/get-connection (:db config))]
+          (jdbc/execute! conn [(str "CREATE TABLE " (db/run-table-name "schema_migrations") "(run_id BIGINT)")])
+          (jdbc/execute! conn [(str "CREATE TABLE " (db/run-members-table-name "schema_migrations") "(other BIGINT)")]))
+        (is (thrown? SQLException (core/migrate config)))
+        (is (not (local-table-exists? config "a")) "the migration was backed out")
+        (is (empty? (completed-ids-in-db config)))))))
+
 (deftest run-table-in-migration-table-schema
   (with-temp-root "run-schema"
     (fn [root]

@@ -227,9 +227,11 @@
          (try
            (when-not (complete? db table-name id)
              (proto/up migration (assoc config :conn db))
-             (mark-complete db table-name name id)
+             ;; marking it complete comes last: if anything before that fails
+             ;; the migration is backed out
              (when run-id
                (record-run-member! db table-name run-id id))
+             (mark-complete db table-name name id)
              :success)
            (catch Throwable up-e
              (if tx-handles-ddl?
