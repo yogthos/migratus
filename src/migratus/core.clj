@@ -82,7 +82,7 @@
     (filter (comp completed? proto/id) (mig/list-migrations config))))
 
 (defn gather-migrations
-  "Returns a list of all migrations from migration dir and db
+  "Returns a list of all migrations from migration dir and db, ordered by id,
   with enriched data:
     - date and time when was applied, unless it's a repeatable migration that
       has changed since;
@@ -97,15 +97,17 @@
                            (let [{:keys [checksum applied-checksum] :as migration} (apply merge v)]
                              (cond-> migration
                                (and checksum (not= checksum applied-checksum)) (dissoc :applied))))]
-    (map unify-mig-values
-         (group-by :id (concat completed-migrations available-migrations)))))
+    (->> (concat completed-migrations available-migrations)
+         (group-by :id)
+         (map unify-mig-values)
+         (sort-by :id))))
 
 (defn all-migrations [config]
   (with-store
     [store (proto/make-store config)]
     (->> store
          (gather-migrations config)
-         (map (fn [e] {:id (:id e) :name (:name e) :applied (:applied e)})))))
+         (map (fn [e] {:id (:id e) :name (or (:name e) (:description e)) :applied (:applied e)})))))
 
 (defn migrations-between
   "Returns a list of non-repeatable migrations between from(inclusive) and to(inclusive)."
@@ -117,8 +119,7 @@
          (filter (fn [e]
                    (and (not (or (:checksum e) (:applied-checksum e)))
                         (>= (:id e) from)
-                        (<= (:id e) to))))
-         (sort-by :id))))
+                        (<= (:id e) to)))))))
 
 (defn migration-name [migration]
   (str (proto/id migration) "-" (proto/name migration)))
@@ -154,7 +155,6 @@
     (let [now        (utils/now)
           completed? (set (proto/completed-ids store))]
       (->> (gather-migrations config store)
-           (sort-by :id)
            (mapv (fn [{:keys [id name description applied mig-type checksum]}]
                    {:id      id
                     :name    (or name description)

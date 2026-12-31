@@ -6,7 +6,9 @@
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
     [migratus.cli :as cli]
-    [migratus.core :as core])
+    [migratus.core :as core]
+    [migratus.migrations :as mig]
+    [migratus.protocols :as proto])
   (:import
     java.io.StringWriter
     java.time.LocalDateTime
@@ -182,6 +184,13 @@
           (write-migration! root 3 "view" "-- :repeatable\nDELETE FROM m1 WHERE id = 1;" nil)
           (is (= #{"view" "m4" "m20990101000000"} (set (listed "--pending"))))
           (is (= ["3" "view" "pending"] (nth (status) 2))))
+        (testing "migrations are listed by id, whatever the order the files are found in"
+          (let [list-migrations mig/list-migrations]
+            (doseq [order [identity reverse]]
+              (with-redefs [mig/list-migrations #(order (sort-by proto/id (list-migrations %)))]
+                (is (= ["m1" "m2" "view" "m4" "m20990101000000"] (map second (status))))
+                (is (= ["m4" "m20990101000000"] (remove #{"view"} (listed "--pending"))))
+                (is (= ["m1" "m2" "view" "m4" "m20990101000000"] (listed "--available")))))))
         (testing "EDN output can be read"
           (is (= #{"view" "m4" "m20990101000000"}
                  (set (map :name (edn/read-string (run-main cfg "list" "--format" "edn")))))))

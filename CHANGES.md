@@ -21,7 +21,7 @@
 * fix `--help` for CLI commands. `reset --help` used to reset the database
 * fix the CLI on Jolt, and log messages running into each other on the JVM
 * allow `:migration-dir` to be an absolute path
-* fix the `list` CLI command always showing repeatable migrations as pending, printing EDN that can't be read, and failing with databases that don't return a `java.util.Date`
+* fix the `list` CLI command always showing repeatable migrations as pending, listing migrations in no particular order, printing EDN that can't be read, and failing with databases that don't return a `java.util.Date`
 * fix `squashing-list` and `create-squash` failing if there's a repeatable migration in the range
 * don't log the credentials in a `:jdbcUrl`
 * fix `:migrate-in-transaction?` not rolling back the whole batch on Jolt
