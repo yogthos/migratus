@@ -59,6 +59,20 @@
   (disconnect [this]
     "Frees resources necessary to run migrations against the store."))
 
+(defprotocol MigrationRunStore
+  "Optional capability for stores that persist which migrations were applied
+  by each migrate invocation. Only used when the rollback-last-run feature is
+  available or requested."
+  (ensure-run-tracking [this]
+    "Prepares any storage used to track migrate runs. Idempotent.")
+  (start-run [this]
+    "Records the start of a migrate run and returns its run id.")
+  (migrate-up-in-run [this migration run-id]
+    "Run and record an up migration as part of run-id.")
+  (last-run-ids [this]
+    "Seq of completed regular migration ids applied by the most recent migrate
+    run, in descending application order."))
+
 (defmulti make-store :store)
 
 (defmulti make-migration*

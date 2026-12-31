@@ -37,6 +37,10 @@
 
 (def rollback-cli-options
   [[nil "--until-just-after MIGRATION-ID" "Migrate down all migrations after migration-id. This only considers completed migrations, and will not migrate up."]
+   [nil "--steps N" "Roll back the last N migrations"
+    :parse-fn parse-long
+    :validate [#(pos? %) "Steps must be a positive integer"]]
+   [nil "--last-run" "Roll back the migrations applied by the last migrate run"]
    ["-h" "--help"]])
 
 (def list-cli-options
@@ -98,10 +102,25 @@
     (cond
       errors (error-msg errors)
 
+      (> (count (filter some? [(:until-just-after options)
+                               (:steps options)
+                               (:last-run options)]))
+         1)
+      (error-msg ["Options --until-just-after, --steps and --last-run are mutually exclusive"])
+
       (:until-just-after options)
       (do (log/debug "configuration is: \n" cfg "\n"
                     "args:" rest-args)
           (migratus/rollback-until-just-after cfg rest-args))
+
+      (:steps options)
+      (do (log/debug "configuration is: \n" cfg "\n"
+                    "steps:" (:steps options))
+          (migratus/rollback-steps cfg (:steps options)))
+
+      (:last-run options)
+      (do (log/debug "configuration is: \n" cfg)
+          (migratus/rollback-last-run cfg))
 
       (empty? args)
       (do (log/debug "configuration is: \n" cfg)

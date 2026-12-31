@@ -13,6 +13,7 @@
 ;;;; under the License.
 (ns migratus.test.database
   (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
             [next.jdbc.quoted :as q]
@@ -27,6 +28,7 @@
             [migratus.utils :as utils])
   (:import java.io.File
            [java.sql Connection SQLException]
+           java.time.Instant
            java.util.jar.JarFile
            (java.util.concurrent CancellationException)))
 
@@ -670,3 +672,291 @@
       (jdbc/execute! (:db config) ["DROP TABLE repeatable_target"])
       (core/reset config)
       (is (test-sql/verify-table-exists? config "repeatable_target")))))
+
+;; Helpers for isolated H2 databases used by regression tests for #248 and #35.
+
+(defn- delete-tree! [^File f]
+  (when (.exists f)
+    (doseq [^File child (reverse (file-seq f))]
+      (.delete child))))
+
+(defn- with-temp-root [prefix f]
+  (let [root (io/file "target" (str prefix "-" (System/nanoTime)))]
+    (.mkdirs root)
+    (try
+      (f root)
+      (finally
+        (delete-tree! root)))))
+
+(defn- write-file! [path content]
+  (let [^File f (io/file path)]
+    (when-let [^File parent (.getParentFile f)]
+      (.mkdirs parent))
+    (spit f content)
+    f))
+
+(defn- write-migration! [mig-dir id name up down]
+  (write-file! (io/file mig-dir (str id "-" name ".up.sql")) up)
+  (write-file! (io/file mig-dir (str id "-" name ".down.sql")) down))
+
+(defn- make-issue-config [root mig-name & [extra]]
+  (let [parent  (io/file root "parent")
+        mig-dir (io/file parent mig-name)
+        db-file (io/file root "db")]
+    {:config  (merge {:store                :database
+                      :parent-migration-dir (str (.getAbsolutePath parent) File/separator)
+                      :migration-dir        mig-name
+                      :db                   {:dbtype "h2"
+                                             :dbname (str (.getAbsolutePath db-file))}}
+                     extra)
+     :mig-dir mig-dir}))
+
+(defn- local-table-exists? [config table]
+  (try
+    (with-open [conn (jdbc/get-connection (:db config))]
+      (jdbc/execute! conn [(str "SELECT 1 FROM " table)]))
+    true
+    (catch Throwable _
+      false)))
+
+(defn- completed-ids-in-db
+  ([config] (completed-ids-in-db config "schema_migrations"))
+  ([config table]
+   (with-open [conn (jdbc/get-connection (:db config))]
+     (->> (jdbc/execute! conn [(str "SELECT id FROM " table " WHERE id != -1")]
+                         {:builder-fn rs/as-unqualified-lower-maps})
+          (map :id)
+          (map #(long %))
+          set))))
+
+(defn- down-log [config]
+  (with-open [conn (jdbc/get-connection (:db config))]
+    (->> (jdbc/execute! conn ["SELECT id FROM down_log ORDER BY seq"]
+                        {:builder-fn rs/as-unqualified-lower-maps})
+         (map :id)
+         (mapv #(long %)))))
+
+;; #248 ----------------------------------------------------------------------
+
+(deftest issue-248-tied-applied-timestamps
+  (with-temp-root "issue248"
+    (fn [root]
+      (let [{:keys [config mig-dir]} (make-issue-config root "migs")]
+        (write-migration! mig-dir 1 "create-foo"
+                          "CREATE TABLE foo(id BIGINT);"
+                          "DROP TABLE IF EXISTS foo;")
+        (write-migration! mig-dir 2 "create-bar"
+                          "CREATE TABLE bar(id BIGINT);"
+                          "DROP TABLE IF EXISTS bar;")
+        (core/migrate config)
+        (with-open [conn (jdbc/get-connection (:db config))]
+          (jdbc/execute! conn ["UPDATE schema_migrations SET applied = TIMESTAMP '2020-01-01 00:00:00'"]))
+        (let [store (proto/make-store config)]
+          (try
+            (proto/connect store)
+            (is (= [2 1] (vec (proto/completed-ids store)))
+                "tied applied timestamps are ordered by descending id")
+            (finally
+              (proto/disconnect store))))
+        (core/rollback config)
+        (is (= #{1} (completed-ids-in-db config)))
+        (is (local-table-exists? config "foo"))
+        (is (not (local-table-exists? config "bar"))
+            "rollback brings down the higher id migration when timestamps tie")
+        (core/rollback config)
+        (is (empty? (completed-ids-in-db config)))
+        (is (not (local-table-exists? config "foo")))))))
+
+;; #268 init regression --------------------------------------------------------
+
+(deftest init-with-missing-migration-directory-logs-and-does-not-throw
+  (with-temp-root "init-missing-dir"
+    (fn [root]
+      (let [{:keys [config]} (make-issue-config root "no-such-migrations")
+            config (assoc config :init-script "init.sql")]
+        (is (nil? (db/find-init-script-in nil "no-such-migrations/" "init.sql")))
+        (is (nil? (core/init config)))))))
+
+;; #35 run tracking -----------------------------------------------------------
+
+(deftest run-table-creation-is-hooked
+  (with-temp-root "run-table-hook"
+    (fn [root]
+      (let [{:keys [config]} (make-issue-config root "migs")
+            seen (atom [])
+            run-table (db/run-table-name "schema_migrations")
+            hooked-config (assoc config
+                                 :modify-sql-fn (fn [sql]
+                                                  (swap! seen conj sql)
+                                                  sql))]
+        (core/migrate hooked-config)
+        (is (some #(re-find (re-pattern (str "CREATE TABLE " run-table)) %)
+                  @seen)
+            "the run table DDL goes through :modify-sql-fn")))))
+
+(deftest run-table-name-keeps-migration-table-schema
+  (let [run (db/run-table-name "app_schema.schema_migrations")]
+    (is (str/starts-with? run "app_schema."))
+    (is (not (str/starts-with? run "app_schema.app_schema."))))
+  (let [run (db/run-table-name "\"Mixed.Schema\".\"schema_migrations\"")]
+    (is (str/starts-with? run "\"Mixed.Schema\"."))
+    (is (not (str/includes? run "schema_migrations"))))
+  (let [run (db/run-table-name "\"a/b\"")]
+    (is (not (str/includes? run ".")))))
+
+(deftest run-tracking-created-lazily-and-ids-are-unique
+  (with-temp-root "run-lazy"
+    (fn [root]
+      (let [{:keys [config]} (make-issue-config root "migs")
+            store (proto/make-store config)
+            run-table (db/run-table-name "schema_migrations")]
+        (try
+          (proto/connect store)
+          (is (not (local-table-exists? config run-table))
+              "connect does not eagerly create the run table")
+          (let [first-id (proto/start-run store)
+                second-id (proto/start-run store)]
+            (is (local-table-exists? config run-table))
+            (is (integer? first-id))
+            (is (< first-id second-id)
+                "run ids are allocated monotonically by the database"))
+          (finally
+            (proto/disconnect store)))))))
+
+(deftest run-table-in-migration-table-schema
+  (with-temp-root "run-schema"
+    (fn [root]
+      (let [{:keys [config mig-dir]} (make-issue-config root "migs")
+            config (assoc config :migration-table-name "run_schema.schema_migrations")
+            table "run_schema.schema_migrations"
+            run-table (db/run-table-name table)
+            unqualified-run (subs run-table (inc (str/last-index-of run-table ".")))]
+        (with-open [conn (jdbc/get-connection (:db config))]
+          (jdbc/execute! conn ["CREATE SCHEMA run_schema"]))
+        (write-migration! mig-dir 20200101000001 "m1"
+                          "CREATE TABLE m1_tbl(id BIGINT);"
+                          "DROP TABLE IF EXISTS m1_tbl;")
+        (core/migrate config)
+        (is (local-table-exists? config table))
+        (is (local-table-exists? config run-table))
+        (is (not (local-table-exists? config unqualified-run))
+            "the run table is created in the migration table's schema, not the search path")
+        (core/rollback-last-run config)
+        (is (empty? (completed-ids-in-db config table)))
+        (is (not (local-table-exists? config "m1_tbl")))))))
+
+(deftest issue-243-database-skips-future-migration
+  (with-temp-root "issue243-db"
+    (fn [root]
+      (let [{:keys [config mig-dir]} (make-issue-config root "migs")]
+        (write-migration! mig-dir 20200101000000 "past"
+                          "CREATE TABLE past_tbl(id BIGINT);"
+                          "DROP TABLE IF EXISTS past_tbl;")
+        (write-migration! mig-dir 20990101000000 "future"
+                          "CREATE TABLE future_tbl(id BIGINT);"
+                          "DROP TABLE IF EXISTS future_tbl;")
+        (core/migrate config)
+        (is (= #{20200101000000} (completed-ids-in-db config)))
+        (is (local-table-exists? config "past_tbl"))
+        (is (not (local-table-exists? config "future_tbl")))
+        (with-redefs [utils/now (constantly (Instant/parse "2099-02-01T00:00:00Z"))]
+          (core/migrate config))
+        (is (= #{20200101000000 20990101000000} (completed-ids-in-db config)))
+        (is (local-table-exists? config "future_tbl"))))))
+
+(deftest issue-35-rollback-last-run-database
+  (testing "rolls back only the migrations applied by the last migrate run"
+    (with-temp-root "issue35-last-run"
+      (fn [root]
+        (let [{:keys [config mig-dir]} (make-issue-config root "migs")]
+          (with-open [conn (jdbc/get-connection (:db config))]
+            (jdbc/execute! conn ["CREATE TABLE down_log(seq BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, id BIGINT)"]))
+          (doseq [id [20200101000001 20200101000002]]
+            (write-migration! mig-dir id (str "m" id)
+                              (str "CREATE TABLE t" id "(id BIGINT);")
+                              (str "INSERT INTO down_log(id) VALUES (" id ");\n--;;\nDROP TABLE IF EXISTS t" id ";")))
+          (core/migrate config)
+          (write-migration! mig-dir 20200101000003 "m3"
+                            "CREATE TABLE t20200101000003(id BIGINT);"
+                            "INSERT INTO down_log(id) VALUES (20200101000003);\n--;;\nDROP TABLE IF EXISTS t20200101000003;")
+          (core/migrate config)
+          (is (= #{20200101000001 20200101000002 20200101000003}
+                 (completed-ids-in-db config)))
+          (core/rollback-last-run config)
+          (is (= #{20200101000001 20200101000002} (completed-ids-in-db config)))
+          (is (= [20200101000003] (down-log config)))
+          (testing "repeating last-run is a no-op rather than targeting an older run"
+            (core/rollback-last-run config)
+            (is (= [20200101000003] (down-log config)))
+            (is (= #{20200101000001 20200101000002} (completed-ids-in-db config))))
+          (testing "an explicit up is not retroactively part of the last run"
+            (core/up config 20200101000003)
+            (core/rollback-last-run config)
+            (is (local-table-exists? config "t20200101000003"))
+            (is (= [20200101000003] (down-log config))))
+          (testing "an empty migrate run becomes the last run"
+            (core/migrate config)
+            (core/rollback-last-run config)
+            (is (local-table-exists? config "t20200101000003"))
+            (is (= #{20200101000001 20200101000002 20200101000003}
+                   (completed-ids-in-db config))))))))
+  (testing "rolls back all migrations of the last batch in reverse order"
+    (with-temp-root "issue35-full-batch"
+      (fn [root]
+        (let [{:keys [config mig-dir]} (make-issue-config root "migs")]
+          (with-open [conn (jdbc/get-connection (:db config))]
+            (jdbc/execute! conn ["CREATE TABLE down_log(seq BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, id BIGINT)"]))
+          (doseq [id [20200101000001 20200101000002 20200101000003]]
+            (write-migration! mig-dir id (str "m" id)
+                              (str "CREATE TABLE t" id "(id BIGINT);")
+                              (str "INSERT INTO down_log(id) VALUES (" id ");\n--;;\nDROP TABLE IF EXISTS t" id ";")))
+          (core/migrate config)
+          (core/rollback-last-run config)
+          (is (= [20200101000003 20200101000002 20200101000001] (down-log config)))
+          (is (empty? (completed-ids-in-db config)))
+          (doseq [id [20200101000001 20200101000002 20200101000003]]
+            (is (not (local-table-exists? config (str "t" id))))))))))
+
+(deftest down-and-rollback-work-without-run-tables
+  (with-temp-root "no-run-tables"
+    (fn [root]
+      (let [{:keys [config mig-dir]} (make-issue-config root "migs")
+            run-table     (db/run-table-name "schema_migrations")
+            members-table (db/run-members-table-name "schema_migrations")]
+        (write-migration! mig-dir 20200101000001 "m1"
+                          "CREATE TABLE t1(id BIGINT);"
+                          "DROP TABLE IF EXISTS t1;")
+        (write-migration! mig-dir 20200101000002 "m2"
+                          "CREATE TABLE t2(id BIGINT);"
+                          "DROP TABLE IF EXISTS t2;")
+        (with-open [conn (jdbc/get-connection (:db config))]
+          (jdbc/execute! conn ["CREATE TABLE schema_migrations (id BIGINT UNIQUE NOT NULL, applied TIMESTAMP, description VARCHAR(1024))"])
+          (jdbc/execute! conn ["INSERT INTO schema_migrations (id, applied, description) VALUES (20200101000001, TIMESTAMP '2020-01-01 00:00:00', 'm1')"])
+          (jdbc/execute! conn ["INSERT INTO schema_migrations (id, applied, description) VALUES (20200101000002, TIMESTAMP '2020-01-01 00:00:01', 'm2')"])
+          (jdbc/execute! conn ["CREATE TABLE t1(id BIGINT)"])
+          (jdbc/execute! conn ["CREATE TABLE t2(id BIGINT)"]))
+        (is (not (db/table-exists? (:db config) run-table)))
+        (is (not (db/table-exists? (:db config) members-table)))
+        (core/rollback config)
+        (is (= #{20200101000001} (completed-ids-in-db config)))
+        (is (not (local-table-exists? config "t2")))
+        (is (not (db/table-exists? (:db config) run-table))
+            "rollback does not create run tables when they are absent")
+        (core/down config 20200101000001)
+        (is (empty? (completed-ids-in-db config)))
+        (is (not (local-table-exists? config "t1")))))))
+
+(deftest migrate-until-just-before-is-recorded-as-a-run
+  (with-temp-root "until-before-run"
+    (fn [root]
+      (let [{:keys [config mig-dir]} (make-issue-config root "migs")]
+        (doseq [id [20200101000001 20200101000002 20200101000003]]
+          (write-migration! mig-dir id (str "m" id)
+                            (str "CREATE TABLE t" id "(id BIGINT);")
+                            (str "DROP TABLE IF EXISTS t" id ";")))
+        (core/migrate-until-just-before config 20200101000003)
+        (is (= #{20200101000001 20200101000002} (completed-ids-in-db config)))
+        (core/rollback-last-run config)
+        (is (empty? (completed-ids-in-db config)))
+        (doseq [id [20200101000001 20200101000002]]
+          (is (not (local-table-exists? config (str "t" id)))))))))

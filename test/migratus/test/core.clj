@@ -20,7 +20,8 @@
             [migratus.migrations :as mig]
             [migratus.utils :as utils]
             [clojure.java.io :as io])
-  (:import [migratus.mock MockStore MockMigration]))
+  (:import [migratus.mock MockStore MockMigration]
+           [java.time Instant]))
 
 (defn migrations [ups downs]
   (for [n (range 4)]
@@ -383,3 +384,70 @@
       (testing "reset re-applies repeatable migrations"
         (reset {})
         (is (= [100 100] @ups))))))
+
+;; #243 future migrations -----------------------------------------------------
+
+(deftest issue-243-migrate-skips-future
+  (testing "selection with a controlled clock"
+    (let [ups (atom [])
+          past (mock/make-migration {:id 20200101000000 :name "past" :ups ups :downs (atom [])})
+          future (mock/make-migration {:id 20990101000000 :name "future" :ups ups :downs (atom [])})
+          legacy (mock/make-migration {:id 7 :name "legacy" :ups ups :downs (atom [])})
+          config {:store :mock :completed-ids (atom #{})}]
+      (with-redefs [mig/list-migrations (constantly [past future legacy])
+                    utils/now (constantly (Instant/parse "2026-01-01T00:00:00Z"))]
+        (is (= #{"past" "future" "legacy"} (set (migratus.core/pending-list config)))
+            "pending-list still shows future migrations")
+        (migrate config)
+        (is (= #{20200101000000 7} (set @ups)))
+        (is (empty? (filter #{20990101000000} @ups))))
+      (reset! ups [])
+      (with-redefs [mig/list-migrations (constantly [past future legacy])
+                    utils/now (constantly (Instant/parse "2099-01-01T00:00:01Z"))]
+        (migrate config))
+      (is (= [20990101000000] @ups))))
+  (testing "a future repeatable migration is not skipped"
+    (let [ups (atom [])
+          repeatable (mock/make-repeatable-migration
+                       {:id 20990101000002 :name "future-trigger" :checksum 1 :ups ups})
+          config {:store :mock :completed-ids (atom #{})}]
+      (with-redefs [mig/list-migrations (constantly [repeatable])
+                    utils/now (constantly (Instant/parse "2026-01-01T00:00:00Z"))]
+        (migrate config))
+      (is (= [20990101000002] @ups)))))
+
+;; #35 rollback operations ----------------------------------------------------
+
+(deftest issue-35-rollback-steps-with-mock-store
+  (let [downs (atom [])
+        migrations (for [id [1 2 3]]
+                     (mock/make-migration {:id id :name (str "id-" id)
+                                           :ups (atom []) :downs downs}))
+        completed (atom #{1 2 3})
+        config {:store :mock :completed-ids completed}]
+    (with-redefs [mig/list-migrations (constantly migrations)]
+      (testing "zero is a no-op"
+        (rollback-steps config 0)
+        (is (empty? @downs))
+        (is (= #{1 2 3} @completed)))
+      (testing "rolls back n migrations in reverse application order"
+        (rollback-steps config 2)
+        (is (= [3 2] @downs))
+        (is (= #{1} @completed)))
+      (testing "rolling back more steps than available rolls back all remaining"
+        (reset! downs [])
+        (rollback-steps config 99)
+        (is (= [1] @downs))
+        (is (empty? @completed)))
+      (testing "negative counts are rejected"
+        (is (thrown? IllegalArgumentException (rollback-steps config -1)))))))
+
+(deftest issue-35-rollback-last-run-unsupported-store
+  (let [store (reify proto/Store
+                (connect [_])
+                (disconnect [_])
+                (completed-ids [_] []))]
+    (with-redefs [proto/make-store (constantly store)]
+      (is (thrown-with-msg? UnsupportedOperationException
+                            #"does not support rolling back the last migrate run"
+            (rollback-last-run {}))))))
