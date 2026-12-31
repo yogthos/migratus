@@ -29,10 +29,55 @@
 
 (def default-migrations-table "schema_migrations")
 
+(declare table-exists?)
+
 (defn migration-table-name
   "Makes migration table name available from config."
   [config]
   (:migration-table-name config default-migrations-table))
+
+(defn- table-schema-prefix
+  "Returns the schema/catalog qualifier of a SQL table name, including the
+   trailing dot, or an empty string when the table name is unqualified. Dots
+   inside double-quoted identifiers are ignored."
+  [table-name]
+  (let [s (str table-name)
+        n (.length ^String s)]
+    (loop [i 0 in-quotes? false last-dot nil]
+      (if (>= i n)
+        (if last-dot (subs s 0 (inc last-dot)) "")
+        (let [c (.charAt ^String s i)]
+          (cond
+            (= c \")
+            (if (and in-quotes?
+                     (< (inc i) n)
+                     (= \" (.charAt ^String s (inc i))))
+              (recur (+ i 2) in-quotes? last-dot)
+              (recur (inc i) (not in-quotes?) last-dot))
+
+            (and (= c \.) (not in-quotes?))
+            (recur (inc i) in-quotes? i)
+
+            :else
+            (recur (inc i) in-quotes? last-dot)))))))
+
+(defn- run-table-suffix [table-name]
+  (format "%08x" (bit-and (.hashCode ^String (str table-name)) 0xffffffff)))
+
+(defn run-table-name
+  "Ledger table used to track migrate runs. Derived from the migration table
+  name and placed in the same schema so custom, schema-qualified, and quoted
+  table names keep working."
+  [table-name]
+  (str (table-schema-prefix table-name)
+       "migratus_runs_" (run-table-suffix table-name)))
+
+(defn run-members-table-name
+  "Table mapping each migrate run to the migration ids it applied, in the same
+  schema as the migration table."
+  [table-name]
+  (str (table-schema-prefix table-name)
+       "migratus_run_migrations_" (run-table-suffix table-name)))
 
 (defn connection-or-spec
   "Migration code from java.jdbc to next.jdbc .
@@ -50,6 +95,41 @@
    namespace."
   [table-name]
   (keyword nil (str table-name)))
+
+(def ^:private ^:dynamic *run-members-table-present*
+  "When bound, overrides whether membership cleanup should run. Callers inside
+   a transaction compute this before starting it, because probing for a missing
+   table with a failing SELECT aborts the transaction on Postgres."
+  nil)
+
+(defn- run-members-table-present?
+  [db table-name]
+  (if (some? *run-members-table-present*)
+    *run-members-table-present*
+    (table-exists? db (run-members-table-name table-name))))
+
+(defn- record-run-member!
+  "Records that the migration was applied in the run. The run itself is recorded
+   along with the first of its migrations, so one that applies nothing, because
+   it failed or another instance had the table reserved, isn't taken for the
+   last run. Called with the migration table reserved."
+  [db table-name run-id id]
+  (let [t-con     (connection-or-spec db)
+        run-table (run-table-name table-name)]
+    (when (empty? (sql/query t-con [(str "SELECT run_id FROM " run-table " WHERE run_id = ?") run-id]))
+      (jdbc/execute! t-con [(str "INSERT INTO " run-table " (run_id) VALUES (?)") run-id]))
+    (jdbc/execute! t-con [(str "INSERT INTO " (run-members-table-name table-name)
+                               " (run_id, migration_id) VALUES (?, ?)")
+                          run-id id])))
+
+(defn- delete-run-memberships!
+  [db table-name ids]
+  (when (and (seq ids) (run-members-table-present? db table-name))
+    (jdbc/execute! (connection-or-spec db)
+                   (into [(str "DELETE FROM " (run-members-table-name table-name)
+                               " WHERE migration_id IN ("
+                               (str/join "," (repeat (count ids) "?")) ")")]
+                         ids))))
 
 (defn- reservation-conflict?
   "True if e, thrown by inserting the reservation row, can mean that another
@@ -124,7 +204,8 @@
 
 (defn mark-not-complete [db table-name id]
   (log/debug "marking" id "not complete")
-  (sql/delete! (connection-or-spec db) (table-key table-name) ["id=?" id]))
+  (sql/delete! (connection-or-spec db) (table-key table-name) ["id=?" id])
+  (delete-run-memberships! db table-name [id]))
 
 (defn mark-not-complete-all [db table-name ids]
   (log/debug "marking" ids "not complete")
@@ -132,28 +213,36 @@
     (jdbc/execute! (connection-or-spec db)
                    [(str "DELETE FROM " table-name " WHERE id IN ("
                          (str/join "," ids)
-                         ")")])))
+                         ")")])
+    (delete-run-memberships! db table-name ids)))
 
-(defn migrate-up* [db {:keys [tx-handles-ddl?] :as config} {:keys [name] :as migration}]
-  (let [id         (proto/id migration)
-        table-name (migration-table-name config)]
-    (with-reservation db table-name
-      (fn []
-        (try
-          (when-not (complete? db table-name id)
-            (proto/up migration (assoc config :conn db))
-            (mark-complete db table-name name id)
-            :success)
-          (catch Throwable up-e
-            (if tx-handles-ddl?
-              (log/error (format "Migration %s failed because %s" name (.getMessage up-e)))
-              (do
-                (log/error (format "Migration %s failed because %s backing out" name (.getMessage up-e)))
-                (try
-                  (proto/down migration (assoc config :conn db))
-                  (catch Throwable down-e
-                    (log/debug down-e (format "As expected, one of the statements failed in %s while backing out the migration" name))))))
-            (throw up-e)))))))
+(defn migrate-up*
+  ([db config migration]
+   (migrate-up* db config migration nil))
+  ([db {:keys [tx-handles-ddl?] :as config} {:keys [name] :as migration} run-id]
+   (let [id         (proto/id migration)
+         table-name (migration-table-name config)]
+     (with-reservation db table-name
+       (fn []
+         (try
+           (when-not (complete? db table-name id)
+             (proto/up migration (assoc config :conn db))
+             ;; marking it complete comes last: if anything before that fails
+             ;; the migration is backed out
+             (when run-id
+               (record-run-member! db table-name run-id id))
+             (mark-complete db table-name name id)
+             :success)
+           (catch Throwable up-e
+             (if tx-handles-ddl?
+               (log/error (format "Migration %s failed because %s" name (.getMessage up-e)))
+               (do
+                 (log/error (format "Migration %s failed because %s backing out" name (.getMessage up-e)))
+                 (try
+                   (proto/down migration (assoc config :conn db))
+                   (catch Throwable down-e
+                     (log/debug down-e (format "As expected, one of the statements failed in %s while backing out the migration" name))))))
+             (throw up-e))))))))
 
 (defn migrate-down* [db config migration]
   (let [id         (proto/id migration)
@@ -167,7 +256,10 @@
 
 (defn mark-complete-repeatable [db table-name description id checksum]
   (log/debug "marking repeatable" description "complete with checksum" checksum)
-  (mark-not-complete db table-name id)
+  ;; not mark-not-complete: repeatable migrations aren't part of a run, and
+  ;; looking for the table that tracks those would abort the transaction on
+  ;; Postgres if it's missing
+  (sql/delete! (connection-or-spec db) (table-key table-name) ["id=?" id])
   (sql/insert! (connection-or-spec db)
                (table-key table-name)
                {:id          id
@@ -194,6 +286,49 @@
   [connectable modify-sql-fn sql]
   (doseq [statement (modify-sql-fn sql)]
     (jdbc/execute! connectable [statement])))
+
+(defn- create-table-if-missing!
+  [db table-name modify-sql-fn ddl]
+  (when-not (table-exists? db table-name)
+    (try
+      (execute-modified! (connection-or-spec db) modify-sql-fn ddl)
+      (catch SQLException e
+        ;; Another instance may have created the table between the check and
+        ;; the CREATE statement.
+        (try
+          (sql/query (connection-or-spec db) [(str "SELECT 1 FROM " table-name)])
+          (catch SQLException select-e
+            ;; "already exists" alone would hide that it's not permitted to read it
+            (throw (ex-info (str "failed to create table '" table-name "': " (ex-message e)
+                                 ", failed to read it: " (ex-message select-e))
+                            {:table table-name}
+                            e))))))))
+
+(defn ensure-run-table!
+  "Creates the tables used to track migrate runs, if missing. They only use what
+   the migration table does, so as to work with any database that it works with."
+  [db table-name modify-sql-fn]
+  (let [run-table     (run-table-name table-name)
+        members-table (run-members-table-name table-name)]
+    (create-table-if-missing!
+     db run-table modify-sql-fn
+     (str "CREATE TABLE " run-table " (run_id BIGINT UNIQUE NOT NULL)"))
+    (create-table-if-missing!
+     db members-table modify-sql-fn
+     (str "CREATE TABLE " members-table
+          " (run_id BIGINT NOT NULL, migration_id BIGINT NOT NULL)"))
+    run-table))
+
+(defn- last-run-id [db table-name]
+  (some-> (sql/query (connection-or-spec db)
+                     [(str "SELECT MAX(run_id) AS max_run_id FROM " (run-table-name table-name))]
+                     {:builder-fn rs/as-unqualified-lower-maps})
+          first
+          :max_run_id
+          long))
+
+(defn start-run* [db config]
+  (inc (or (last-run-id db (migration-table-name config)) 0)))
 
 (defn- repeatable-row?
   "Repeatable migrations are recorded with a checksum; regular ones without.
@@ -270,12 +405,17 @@
              (first)
              (.getInputStream jar))))
 
+(defn find-init-script-in
+  [migration-dir dir init-script-name]
+  (when migration-dir
+    (if (instance? File migration-dir)
+      (find-init-script-file migration-dir init-script-name)
+      (find-init-script-resource dir migration-dir init-script-name))))
+
 (defn find-init-script [dir init-script-name]
   (let [dir (utils/ensure-trailing-slash dir)]
     (when-let [migration-dir (utils/find-migration-dir dir)]
-      (if (instance? File migration-dir)
-        (find-init-script-file migration-dir init-script-name)
-        (find-init-script-resource dir migration-dir init-script-name)))))
+      (find-init-script-in migration-dir dir init-script-name))))
 
 (defn connection-from-datasource [ds]
   (try (.getConnection ^DataSource ds)
@@ -316,13 +456,23 @@
     (when-not (or (.isClosed conn) (:managed-connection? (:db config)))
       (.close conn))))
 
+(defn- compare-applied
+  [[applied-a id-a] [applied-b id-b]]
+  (let [c (compare applied-a applied-b)]
+    (if (zero? c)
+      (compare id-a id-b)
+      c)))
+
+(defn- sort-completed-rows [rows]
+  (sort-by (juxt :applied :id) #(compare-applied %2 %1) rows))
+
 (defn completed-ids* [db table-name]
   (let [t-con (connection-or-spec db)]
     (->> (sql/query t-con
                     [(str "select * from " table-name " where id != " reserved-id)]
                     {:builder-fn rs/as-unqualified-lower-maps})
          (remove repeatable-row?)
-         (sort-by :applied #(compare %2 %1))
+         sort-completed-rows
          (map :id)
          (doall))))
 
@@ -333,7 +483,7 @@
                     {:builder-fn rs/as-unqualified-lower-maps})
          (remove repeatable-row?)
          (map #(dissoc % :checksum))
-         (sort-by :applied #(compare %2 %1))
+         sort-completed-rows
          (vec))))
 
 (defn table-exists?
@@ -352,6 +502,21 @@
     true
     (catch SQLException _
       false)))
+
+(defn last-run-ids* [db table-name]
+  (let [members-table (run-members-table-name table-name)]
+    (if-let [run-id (and (table-exists? db (run-table-name table-name))
+                         (table-exists? db members-table)
+                         (last-run-id db table-name))]
+      (let [member-ids (->> (sql/query (connection-or-spec db)
+                                       [(str "SELECT migration_id FROM " members-table
+                                             " WHERE run_id = ?")
+                                        run-id]
+                                       {:builder-fn rs/as-unqualified-lower-maps})
+                            (map (comp long :migration_id))
+                            set)]
+        (filterv #(contains? member-ids (long %)) (completed-ids* db table-name)))
+      [])))
 
 (defn migration-table-up-to-date?
   [db table-name]
@@ -430,8 +595,9 @@
     (props/inject-properties properties init-script)
     init-script))
 
-(defn init-db! [db migration-dir init-script-name modify-sql-fn transaction? properties]
-  (if-let [init-script (some-> (find-init-script migration-dir init-script-name)
+(defn- init-db-with-location!
+  [db migration-dir dir init-script-name modify-sql-fn transaction? properties]
+  (if-let [init-script (some-> (find-init-script-in migration-dir dir init-script-name)
                                slurp
                                (inject-properties properties))]
     (if transaction?
@@ -440,18 +606,41 @@
       (run-init-script! init-script-name init-script (connection-or-spec db) modify-sql-fn transaction?))
     (log/error "could not locate the initialization script '" init-script-name "'")))
 
+(defn init-db! [db migration-dir init-script-name modify-sql-fn transaction? properties]
+  (let [dir (utils/ensure-trailing-slash migration-dir)]
+    (init-db-with-location! db (utils/find-migration-dir dir) dir
+                            init-script-name modify-sql-fn transaction? properties)))
+
+(defn- migrate-up-with-tx
+  "Runs migrate-up* in a transaction when the migration opts into one,
+   otherwise against the configured database spec."
+  [connection config migration run-id]
+  (if (proto/tx? migration :up)
+    (jdbc/with-transaction [t-con (connection-or-spec connection)]
+      (migrate-up* t-con config migration run-id))
+    (migrate-up* (:db config) config migration run-id)))
+
+(defn- run-members-table-exists?
+  "Checked outside migration transactions so a missing membership table does not
+   abort the transaction on Postgres."
+  [db config]
+  (table-exists? db (run-members-table-name (migration-table-name config))))
+
 (defrecord Database [connection config]
   proto/Store
   (config [this] config)
   (init [this]
-    (let [conn (connect* (assoc (:db config) :transaction? (:init-in-transaction? config)))]
+    (let [conn (connect* (assoc (:db config) :transaction? (:init-in-transaction? config)))
+          dir (utils/ensure-trailing-slash (utils/get-migration-dir config))
+          migration-dir (utils/find-migration-dir-for-config config)]
       (try
-        (init-db! conn
-                  (utils/get-migration-dir config)
-                  (utils/get-init-script config)
-                  (sql-mig/wrap-modify-sql-fn (:modify-sql-fn config))
-                  (get config :init-in-transaction? true)
-                  (props/load-properties config))
+        (init-db-with-location! conn
+                                migration-dir
+                                dir
+                                (utils/get-init-script config)
+                                (sql-mig/wrap-modify-sql-fn (:modify-sql-fn config))
+                                (get config :init-in-transaction? true)
+                                (props/load-properties config))
         (finally
           (disconnect* conn config)))))
   (completed-ids [this]
@@ -461,22 +650,23 @@
   (migrate-up [this migration]
               (log/info "Connection is " @connection
                         "Config is" (update config :db utils/censor-password))
-              (if (proto/tx? migration :up)
-                (jdbc/with-transaction [t-con (connection-or-spec @connection)]
-                  (migrate-up* t-con config migration))
-                (migrate-up* (:db config) config migration)))
+              (migrate-up-with-tx @connection config migration nil))
   (migrate-down [this migration]
                 (log/info "Connection is " @connection
                           "Config is" (update config :db utils/censor-password))
-                (if (proto/tx? migration :down)
-                  (jdbc/with-transaction [t-con (connection-or-spec @connection)]
-                    (migrate-down* t-con config migration))
-                  (migrate-down* (:db config) config migration)))
+                (let [members-present? (run-members-table-exists? @connection config)]
+                  (binding [*run-members-table-present* members-present?]
+                    (if (proto/tx? migration :down)
+                      (jdbc/with-transaction [t-con (connection-or-spec @connection)]
+                        (migrate-down* t-con config migration))
+                      (migrate-down* (:db config) config migration)))))
   (squash [this ids name]
           (log/info "Connection is " @connection
                     "Config is" (update config :db utils/censor-password))
-          (jdbc/with-transaction [t-con (connection-or-spec @connection)]
-            (squash* t-con config ids name)))
+          (let [members-present? (run-members-table-exists? @connection config)]
+            (binding [*run-members-table-present* members-present?]
+              (jdbc/with-transaction [t-con (connection-or-spec @connection)]
+                (squash* t-con config ids name)))))
   (connect [this]
     (reset! connection (connect* (:db config)))
     (init-schema! @connection
@@ -500,8 +690,26 @@
   (clear-repeatable-checksums [this]
     (clear-repeatable-checksums* @connection (migration-table-name config)))
   (execute-in-tx [this f]
-    (jdbc/with-transaction [_ (connection-or-spec @connection)]
-      (f))))
+    (let [conn @connection]
+      (jdbc/with-transaction [t-con (connection-or-spec conn)]
+        ;; f has to use t-con: on Jolt that isn't the same connection, and a
+        ;; transaction started on the original one would commit on its own
+        (reset! connection {:connection t-con})
+        (try
+          (f)
+          (finally
+            (reset! connection conn))))))
+  proto/MigrationRunStore
+  (ensure-run-tracking [this]
+    (ensure-run-table! @connection
+                       (migration-table-name config)
+                       (sql-mig/wrap-modify-sql-fn (:modify-sql-fn config))))
+  (start-run [this]
+    (start-run* @connection config))
+  (migrate-up-in-run [this migration run-id]
+    (migrate-up-with-tx @connection config migration run-id))
+  (last-run-ids [this]
+    (last-run-ids* @connection (migration-table-name config))))
 
 (defmethod proto/make-store :database
   [config]

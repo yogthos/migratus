@@ -4,6 +4,8 @@
     [clojure.java.io :as io])
   (:import
     java.io.File
+    [java.time Instant LocalDateTime ZoneOffset]
+    [java.time.format DateTimeFormatter DateTimeParseException ResolverStyle]
     java.util.jar.JarFile
     [java.util Map]
     [java.util.zip CRC32]
@@ -13,6 +15,44 @@
 (def default-migration-parent "resources/")
 (def default-migration-dir "migrations")
 (def default-init-script-name "init.sql")
+
+(def ^:dynamic *clock*
+  "Source of the current Instant. Dynamically bindable for tests."
+  #(Instant/now))
+
+(defn now
+  "Returns the current Instant from the clock."
+  []
+  (*clock*))
+
+(def ^DateTimeFormatter timestamp-formatter
+  (-> (DateTimeFormatter/ofPattern "uuuuMMddHHmmss")
+      (.withResolverStyle ResolverStyle/STRICT)))
+
+(defn format-timestamp
+  "Formats an Instant as a fourteen-digit UTC migration timestamp."
+  [^Instant instant]
+  (.format timestamp-formatter (LocalDateTime/ofInstant instant ZoneOffset/UTC)))
+
+(defn parse-timestamp
+  "Parses a fourteen-digit UTC migration timestamp into an Instant.
+  Returns nil when value is not a valid fourteen-digit timestamp."
+  [value]
+  (let [s (str value)]
+    (when (re-matches #"\d{14}" s)
+      (try
+        (.toInstant (LocalDateTime/parse s timestamp-formatter) ZoneOffset/UTC)
+        (catch DateTimeParseException _ nil)))))
+
+(defn valid-timestamp?
+  "Returns true when value is a valid fourteen-digit UTC migration timestamp."
+  [value]
+  (some? (parse-timestamp value)))
+
+(defn timestamp
+  "Returns the current time as a fourteen-digit UTC migration timestamp."
+  []
+  (format-timestamp (now)))
 
 (defn crc32 [^String s]
   (let [crc (CRC32.)
@@ -43,10 +83,7 @@
 
 (defn resolve-uri
   ^URI [^JarFile migration-dir]
-  (try
-    (URI. (str "jar:file:" (.getName migration-dir)))
-    (catch java.net.URISyntaxException _
-      (URI. (str "jar:" (-> migration-dir .getName io/file .toURI))))))
+  (URI. (str "jar:" (-> migration-dir .getName io/file .getAbsoluteFile .toURI))))
 
 (defn get-file-system
   [uri]
@@ -60,16 +97,29 @@
         (catch FileSystemAlreadyExistsException _ nil))
       (get-fs))))
 
+(defn normalize-path
+  "Replace backslashes with forwardslashes"
+  [^String s]
+  (str/replace s "\\" "/"))
+
 (defn script-excluded?
   "Returns true if the script should be excluded according
-  to the collection of globs in exclude-scripts."
+  to the collection of globs in exclude-scripts. The script may be a path
+  relative to the migration directory; globs are matched against both that
+  relative path and the script's basename."
   [script migration-dir exclude-scripts]
   (when (seq exclude-scripts)
     (let [^FileSystem fs (if (instance? File migration-dir)
                            (.getFileSystem (.toPath ^File migration-dir))
                            (get-file-system (resolve-uri migration-dir)))
-          path (.getPath fs script (make-array String 0))]
-      (some #(.matches (.getPathMatcher fs (str "glob:" %)) path)
+          normalized (normalize-path (str script))
+          file-name (last (str/split normalized #"/"))
+          paths (distinct
+                  [(.getPath fs normalized (make-array String 0))
+                   (.getPath fs file-name (make-array String 0))])]
+      (some (fn [pattern]
+              (let [matcher (.getPathMatcher fs (str "glob:" pattern))]
+                (some #(.matches matcher %) paths)))
             exclude-scripts))))
 
 (defn ensure-trailing-slash
@@ -94,27 +144,56 @@
           (jar-name)
           (JarFile.)))
 
+(defn- classpath-migration-dir
+  [^ClassLoader class-loader ^String dir]
+  (when-let [^URL url (.getResource class-loader dir)]
+    (if (= "jar" (.getProtocol url))
+      (jar-file url)
+      (File. (URLDecoder/decode (.getFile url) "UTF-8")))))
+
+(defn- existing-migration-dir [parent-dir dir]
+  (let [migration-dir (io/file parent-dir dir)]
+    (when (.exists migration-dir)
+      migration-dir)))
+
 (defn find-migration-dir
   "Finds the given directory on the classpath. For backward
   compatibility, tries the System ClassLoader first, but falls back to
   using the Context ClassLoader like Clojure's compiler.
-  If classloaders return nothing try to find it on a filesystem."
+  If classloaders return nothing try to find it on a filesystem.
+  When explicit-parent? is true, parent-dir/dir is checked before the
+  classpath."
   ([^String dir]
    (or (find-migration-dir (ClassLoader/getSystemClassLoader) default-migration-parent dir)
        (-> (Thread/currentThread)
            (.getContextClassLoader)
            (find-migration-dir default-migration-parent dir))))
   ([^ClassLoader class-loader ^String parent-dir ^String dir]
-   (if-let [^URL url (.getResource class-loader dir)]
-     (if (= "jar" (.getProtocol url))
-       (jar-file url)
-       (File. (URLDecoder/decode (.getFile url) "UTF-8")))
-     (let [migration-dir (io/file parent-dir dir)]
-       (if (.exists migration-dir)
-         migration-dir
+   (find-migration-dir class-loader parent-dir dir false))
+  ([^ClassLoader class-loader ^String parent-dir ^String dir explicit-parent?]
+   (if explicit-parent?
+     (or (existing-migration-dir parent-dir dir)
+         (classpath-migration-dir class-loader dir)
          (let [no-implicit-parent-dir (io/file dir)]
            (when (.exists no-implicit-parent-dir)
-             no-implicit-parent-dir)))))))
+             no-implicit-parent-dir)))
+     (or (classpath-migration-dir class-loader dir)
+         (existing-migration-dir parent-dir dir)
+         (let [no-implicit-parent-dir (io/file dir)]
+           (when (.exists no-implicit-parent-dir)
+             no-implicit-parent-dir))))))
+
+(defn find-migration-dir-for-config
+  "Resolves the migration directory for config, honoring an explicit
+  :parent-migration-dir before the classpath. Returns a File or JarFile,
+  or nil when the directory cannot be found."
+  [config]
+  (let [dir      (ensure-trailing-slash (get-migration-dir config))
+        parent   (get-parent-migration-dir config)
+        explicit? (some? (:parent-migration-dir config))]
+    (or (find-migration-dir (ClassLoader/getSystemClassLoader) parent dir explicit?)
+        (find-migration-dir (.getContextClassLoader (Thread/currentThread))
+                            parent dir explicit?))))
 
 (defn deep-merge
   "Merge keys at all nested levels of the maps."
@@ -129,11 +208,6 @@
       (doseq [child (.listFiles f)]
         (recursive-delete child))
       (.delete f))))
-
-(defn normalize-path
-  "Replace backslashes with forwardslashes"
-  [^String s]
-  (str/replace s "\\" "/"))
 
 (defmulti censor-password class)
 

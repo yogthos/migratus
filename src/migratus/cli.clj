@@ -32,11 +32,17 @@
    ["-h" "--help"]])
 
 (def migrate-cli-options
-  [[nil "--until-just-before MIGRATION-ID" "Run all migrations preceding migration-id. This is useful when testing that a migration behaves as expected on fixture data. This only considers uncompleted migrations, and will not migrate down."]
+  [[nil "--until-just-before MIGRATION-ID" "Run all migrations preceding migration-id. This is useful when testing that a migration behaves as expected on fixture data. This only considers uncompleted migrations, and will not migrate down."
+    :parse-fn parse-long]
    ["-h" "--help"]])
 
 (def rollback-cli-options
-  [[nil "--until-just-after MIGRATION-ID" "Migrate down all migrations after migration-id. This only considers completed migrations, and will not migrate up."]
+  [[nil "--until-just-after MIGRATION-ID" "Migrate down all migrations after migration-id. This only considers completed migrations, and will not migrate up."
+    :parse-fn parse-long]
+   [nil "--steps N" "Roll back the last N migrations"
+    :parse-fn parse-long
+    :validate [#(pos? %) "Steps must be a positive integer"]]
+   [nil "--last-run" "Roll back the migrations applied by the last migrate run"]
    ["-h" "--help"]])
 
 (def list-cli-options
@@ -77,31 +83,44 @@
               (str/join (usage summary)))))
 
 (defn run-migrate [cfg args]
-  (let [{:keys [options arguments errors summary]} (parse-opts args migrate-cli-options :in-order true)
-        rest-args (rest arguments)]
+  (let [{:keys [options errors summary]} (parse-opts args migrate-cli-options :in-order true)]
 
     (cond
       errors (error-msg errors)
       (:until-just-before options)
       (do (log/debug "configuration is: \n" cfg "\n"
-                    "arguments:" rest-args)
-          (migratus/migrate-until-just-before cfg rest-args))
+                    "until just before:" (:until-just-before options))
+          (migratus/migrate-until-just-before cfg (:until-just-before options)))
       (empty? args)
       (do (log/debug "calling (migrate cfg)" cfg)
           (migratus/migrate cfg))
       :else (no-match-message args summary))))
 
 (defn run-rollback [cfg args]
-  (let [{:keys [options arguments errors summary]} (parse-opts args rollback-cli-options :in-order true)
-        rest-args (rest arguments)]
+  (let [{:keys [options errors summary]} (parse-opts args rollback-cli-options :in-order true)]
 
     (cond
       errors (error-msg errors)
 
+      (> (count (filter some? [(:until-just-after options)
+                               (:steps options)
+                               (:last-run options)]))
+         1)
+      (error-msg ["Options --until-just-after, --steps and --last-run are mutually exclusive"])
+
       (:until-just-after options)
       (do (log/debug "configuration is: \n" cfg "\n"
-                    "args:" rest-args)
-          (migratus/rollback-until-just-after cfg rest-args))
+                    "until just after:" (:until-just-after options))
+          (migratus/rollback-until-just-after cfg (:until-just-after options)))
+
+      (:steps options)
+      (do (log/debug "configuration is: \n" cfg "\n"
+                    "steps:" (:steps options))
+          (migratus/rollback-steps cfg (:steps options)))
+
+      (:last-run options)
+      (do (log/debug "configuration is: \n" cfg)
+          (migratus/rollback-last-run cfg))
 
       (empty? args)
       (do (log/debug "configuration is: \n" cfg)

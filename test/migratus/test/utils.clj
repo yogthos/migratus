@@ -50,3 +50,21 @@
                  (range threads))
             (mapv #(deref % 500 nil)))))
       (is (zero? (count @errors))))))
+
+(deftest test-script-excluded-relative-paths-and-basenames
+  (let [dir (io/file "target" (str "utils-exclude-" (System/nanoTime)))]
+    (.mkdirs (io/file dir "sub"))
+    (try
+      (is (script-excluded? "sub/ignored.sql" dir #{"sub/*.sql"}))
+      (is (script-excluded? "sub/ignored.sql" dir #{"ignored.sql"}))
+      (is (not (script-excluded? "sub/kept.sql" dir #{"sub/ignored.sql"})))
+      (finally
+        (recursive-delete dir)))))
+
+(deftest test-timestamp-format-and-parse
+  (is (= "20990101010203"
+         (format-timestamp (java.time.Instant/parse "2099-01-01T01:02:03Z"))))
+  (is (= "20990101010203" (format-timestamp (parse-timestamp "20990101010203"))))
+  (is (nil? (parse-timestamp "2099010100000")))
+  (is (nil? (parse-timestamp "20200101999999")))
+  (is (nil? (parse-timestamp "2099-01-01"))))

@@ -12,7 +12,27 @@
 ;;;; License for the specific language governing permissions and limitations
 ;;;; under the License.
 (ns migratus.mock
-  (:require [migratus.protocols :as proto]))
+  (:require [migratus.protocols :as proto])
+  (:import [java.util Collections WeakHashMap]))
+
+(defonce ^:private run-states
+  (Collections/synchronizedMap (WeakHashMap.)))
+
+(defn- run-state [store]
+  (let [key (:completed-ids store)]
+    (locking run-states
+      (or (.get run-states key)
+          (let [state (atom {:next-run-id 0 :runs {}})]
+            (.put run-states key state)
+            state)))))
+
+(defn- remove-membership! [store id]
+  (swap! (run-state store)
+         update :runs
+         (fn [runs]
+           (into {} (map (fn [[run-id ids]]
+                           [run-id (vec (remove #{id} ids))]))
+                 runs))))
 
 (defrecord MockMigration [db id name ups downs tx?]
   proto/Migration
@@ -55,16 +75,17 @@
   proto/Store
   (init [this])
   (completed-ids [this]
-    @completed-ids)
+    (vec (sort > @completed-ids)))
   (completed [this]
-    (map (fn [id] {:id id :applied true}) @completed-ids))
+    (map (fn [id] {:id id :applied true}) (sort > @completed-ids)))
   (migrate-up [this migration]
     (proto/up migration config)
     (swap! completed-ids conj (proto/id migration))
     :success)
   (migrate-down [this migration]
     (proto/down migration config)
-    (swap! completed-ids disj (proto/id migration)))
+    (swap! completed-ids disj (proto/id migration))
+    (remove-membership! this (proto/id migration)))
   (connect [this])
   (disconnect [this])
   (repeatable-checksums [this]
@@ -76,7 +97,27 @@
   (clear-repeatable-checksums [this]
     (reset! repeatable-checksums {}))
   (execute-in-tx [this f]
-    (f)))
+    (f))
+  proto/MigrationRunStore
+  (ensure-run-tracking [this] nil)
+  (start-run [this]
+    (let [state (run-state this)
+          run-id (inc (:next-run-id @state))]
+      (swap! state #(-> %
+                        (assoc :next-run-id run-id)
+                        (assoc-in [:runs run-id] [])))
+      run-id))
+  (migrate-up-in-run [this migration run-id]
+    (proto/up migration config)
+    (swap! completed-ids conj (proto/id migration))
+    (swap! (run-state this) update-in [:runs run-id] (fnil conj []) (proto/id migration))
+    :success)
+  (last-run-ids [this]
+    (let [state @(run-state this)
+          last-id (:next-run-id state)
+          members (get-in state [:runs last-id] [])
+          completed @completed-ids]
+      (vec (filter completed (reverse members))))))
 
 (defn make-migration [{:keys [id name ups downs tx?]}]
   (MockMigration. nil id name ups downs tx?))

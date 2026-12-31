@@ -18,8 +18,11 @@
     [clojure.tools.logging :as log]
     [migratus.migrations :as mig]
     [migratus.protocols :as proto]
+    [migratus.utils :as utils]
     migratus.database
-    [next.jdbc.transaction :as jdbc-tx]))
+    [next.jdbc.transaction :as jdbc-tx])
+  (:import
+    [java.time Instant]))
 
 (defmacro ^{:private true} assert-args
   [& pairs]
@@ -48,11 +51,19 @@
           (finally
             (proto/disconnect ~form)))))))
 
+(defn- interrupted!
+  "Stops migration orchestration when the thread has been cancelled."
+  []
+  (when (Thread/interrupted)
+    (log/info "Thread cancellation detected.  Stopping migration.")
+    (throw (InterruptedException. "Migration interrupted by thread cancellation."))))
+
 (defn run [store ids command]
   (binding [jdbc-tx/*nested-tx* :ignore]
     (try
       (log/info "Starting migrations")
       (proto/connect store)
+      (interrupted!)
       (command store ids)
       (catch java.sql.BatchUpdateException e
         (throw (or (.getNextException e) e)))
@@ -111,6 +122,14 @@
   [migration]
   (satisfies? proto/RepeatableMigration migration))
 
+(defn- future-migration?
+  "True for a non-repeatable migration whose id is a valid fourteen-digit UTC
+  timestamp later than now. Legacy or invalid ids are never future."
+  [^Instant now migration]
+  (and (not (repeatable-migration? migration))
+       (when-let [instant (utils/parse-timestamp (str (proto/id migration)))]
+         (.isAfter ^Instant instant now))))
+
 (defn uncompleted-migrations
   "Returns a list of uncompleted, non-repeatable migrations.
    Fetch list of applied migrations from db and existing migrations from migrations dir.
@@ -142,27 +161,31 @@
   [config store]
   (pending-repeatable store (mig/list-migrations config)))
 
-(defn- up* [store migration]
-  (log/info "Up" (migration-name migration))
-  (proto/migrate-up store migration))
+(defn- up*
+  ([store migration] (up* store migration nil))
+  ([store migration run-id]
+   (log/info "Up" (migration-name migration))
+   (if run-id
+     (proto/migrate-up-in-run store migration run-id)
+     (proto/migrate-up store migration))))
 
-(defn- migrate-up* [store migrations]
-  (let [migrations (sort-by proto/id migrations)]
-    (when (seq migrations)
-      (log/info "Running up for" (pr-str (vec (map proto/id migrations))))
-      (loop [[migration & more] migrations]
-        (when migration
-          (when (Thread/interrupted)
-            (log/info "Thread cancellation detected.  Stopping migration.")
-            (throw (InterruptedException. "Migration interrupted by thread cancellation.")))
-          (case (up* store migration)
-            :success (recur more)
-            :ignore (do
-                      (log/info "Migration reserved by another instance. Ignoring.")
-                      :ignore)
-            (do
-              (log/error "Stopping:" (migration-name migration) "failed to migrate")
-              :failure)))))))
+(defn- migrate-up*
+  ([store migrations] (migrate-up* store migrations nil))
+  ([store migrations run-id]
+   (let [migrations (sort-by proto/id migrations)]
+     (when (seq migrations)
+       (log/info "Running up for" (pr-str (vec (map proto/id migrations))))
+       (loop [[migration & more] migrations]
+         (when migration
+           (interrupted!)
+           (case (up* store migration run-id)
+             :success (recur more)
+             :ignore (do
+                       (log/info "Migration reserved by another instance. Ignoring.")
+                       :ignore)
+             (do
+               (log/error "Stopping:" (migration-name migration) "failed to migrate")
+               :failure))))))))
 
 (defn- repeatable-up* [store migration]
   (log/info "Repeatable up" (migration-name migration))
@@ -210,25 +233,45 @@
     (proto/execute-in-tx store f)
     (f)))
 
-(defn- run-migrate [store regular repeatable]
-  (let [regular-result (migrate-up* store regular)]
-    (if (contains? #{:ignore :failure} regular-result)
-      regular-result
-      (migrate-repeatable-up* store repeatable))))
+(defn- run-migrate
+  ([store regular repeatable]
+   (run-migrate store regular repeatable nil))
+  ([store regular repeatable run-id]
+   (let [regular-result (migrate-up* store regular run-id)]
+     (if (contains? #{:ignore :failure} regular-result)
+       regular-result
+       (migrate-repeatable-up* store repeatable)))))
+
+(defn- run-migrate-batch
+  "Applies regular and repeatable migrations as one migrate batch, recording
+   the regular migrations, if any, in a run when the store supports run tracking."
+  [config store regular repeatable]
+  (let [run-aware? (and (seq regular)
+                        (satisfies? proto/MigrationRunStore store))]
+    ;; assert before opening the batch transaction (execute-in-tx), so an
+    ;; incompatible migration is rejected without touching the database
+    (assert-transactable! config (concat regular repeatable))
+    (when run-aware?
+      (proto/ensure-run-tracking store))
+    (execute-in-tx config store
+      (fn []
+        (let [run-id (when run-aware?
+                       (proto/start-run store))]
+          (run-migrate store regular repeatable run-id))))))
 
 (defn migrate
   "Bring up any migrations that are not completed.
-  Returns nil if successful, :ignore if the table is reserved, :failure otherwise.
-  Supports thread cancellation."
+  Migrations with a future fourteen-digit UTC timestamp are skipped until their
+  timestamp has passed. Returns nil if successful, :ignore if the table is
+  reserved, :failure otherwise. Supports thread cancellation."
   [config]
   (run (proto/make-store config) nil
        (fn [store _]
-         (let [regular    (uncompleted-migrations config store)
+         (let [now        (utils/now)
+               regular    (->> (uncompleted-migrations config store)
+                               (remove #(future-migration? now %)))
                repeatable (pending-repeatable-migrations config store)]
-           ;; assert before opening the batch transaction (execute-in-tx), so an
-           ;; incompatible migration is rejected without touching the database
-           (assert-transactable! config (concat regular repeatable))
-           (execute-in-tx config store (fn [] (run-migrate store regular repeatable)))))))
+           (run-migrate-batch config store regular repeatable)))))
 
 (defn up
   "Bring up the migrations identified by ids.
@@ -244,17 +287,34 @@
            (assert-transactable! config (concat regular repeatable))
            (execute-in-tx config store (fn [] (run-migrate store regular repeatable)))))))
 
+(defn- down-migrations!
+  [store migrations]
+  (when (seq migrations)
+    (log/info "Running down for" (pr-str (vec (map proto/id migrations))))
+    (doseq [migration migrations]
+      (log/info "Down" (migration-name migration))
+      (proto/migrate-down store migration))))
+
 (defn- run-down [config store ids]
   (let [completed  (set (proto/completed-ids store))
         ids        (set/intersection (set ids) completed)
         migrations (filter (comp ids proto/id)
                            (mig/list-migrations config))
         migrations (reverse (sort-by proto/id migrations))]
-    (when (seq migrations)
-      (log/info "Running down for" (pr-str (vec (map proto/id migrations))))
-      (doseq [migration migrations]
-        (log/info "Down" (migration-name migration))
-        (proto/migrate-down store migration)))))
+    (down-migrations! store migrations)))
+
+(defn- run-down-ordered
+  "Bring down the given ids in the order supplied, skipping ids that are not
+  completed or repeatable."
+  [config store ids]
+  (let [completed (set (proto/completed-ids store))
+        by-id     (into {} (map (juxt proto/id identity))
+                        (remove repeatable-migration? (mig/list-migrations config)))
+        migrations (keep (fn [id]
+                           (when (contains? completed id)
+                             (get by-id id)))
+                         (distinct ids))]
+    (down-migrations! store migrations)))
 
 (defn down
   "Bring down the migrations identified by ids.
@@ -263,12 +323,7 @@
   (run (proto/make-store config) ids (partial run-down config)))
 
 (defn- rollback* [config store _]
-  (run-down
-    config
-    store
-    (->> (proto/completed-ids store)
-         first
-         vector)))
+  (run-down-ordered config store (take 1 (proto/completed-ids store))))
 
 (defn- reset* [config store _]
   (run-down config store (->> (proto/completed-ids store) sort))
@@ -281,6 +336,36 @@
   "Rollback the last migration that was successfully applied."
   [config]
   (run (proto/make-store config) nil (partial rollback* config)))
+
+(defn- rollback-steps* [config store n]
+  (if (zero? n)
+    nil
+    (run-down-ordered config store (take n (proto/completed-ids store)))))
+
+(defn rollback-steps
+  "Rollback the last n migrations that were successfully applied, in reverse
+  application order. Zero is a no-op, fewer available migrations rolls back all
+  available, and negative counts are rejected."
+  [config n]
+  (when-not (and (integer? n) (not (neg? n)))
+    (throw (IllegalArgumentException.
+             (str "Rollback steps must be a non-negative integer, got " (pr-str n)))))
+  (run (proto/make-store config) nil
+       (fn [store _]
+         (rollback-steps* config store n))))
+
+(defn- rollback-last-run* [config store _]
+  (if (satisfies? proto/MigrationRunStore store)
+    (run-down-ordered config store (proto/last-run-ids store))
+    (throw (UnsupportedOperationException.
+             "The configured store does not support rolling back the last migrate run"))))
+
+(defn rollback-last-run
+  "Rollback the migrations that are still completed and were applied by the most
+  recent migrate run. A migrate that had nothing to apply doesn't count as one.
+  Doing this again without a migrate in between doesn't roll back an older run."
+  [config]
+  (run (proto/make-store config) nil (partial rollback-last-run* config)))
 
 (defn reset
   "Reset the database by down-ing all migrations successfully
@@ -295,9 +380,15 @@
   (proto/init (proto/make-store config)))
 
 (defn create
-  "Create a new migration with the current date"
-  [config & [name type]]
-  (mig/create config name (or type :sql)))
+  "Create a new migration with the current date. Accepts an optional migration
+  type and an options map with :timestamp (a valid fourteen-digit UTC string,
+  number, or Instant) or :future-days (a non-negative integer)."
+  ([config name]
+   (mig/create config name :sql {}))
+  ([config name migration-type]
+   (mig/create config name (or migration-type :sql) {}))
+  ([config name migration-type opts]
+   (mig/create config name (or migration-type :sql) opts)))
 
 (defn create-squash
   "Delete all migrations between from and to,
@@ -377,15 +468,23 @@
 (defn migrate-until-just-before
   "Run all migrations preceding migration-id. This is useful when testing that a
   migration behaves as expected on fixture data. This only considers uncompleted
-  migrations, and will not migrate down."
+  migrations, and will not migrate down. Migrations it applies are recorded as a
+  migrate run."
   [config migration-id]
-  (with-store [store (proto/make-store config)]
-              (->> (uncompleted-migrations config store)
-                   (map proto/id)
-                   distinct
-                   sort
-                   (take-while #(< % migration-id))
-                   (apply up config))))
+  (run (proto/make-store config) nil
+       (fn [store _]
+         (let [now (utils/now)
+               ids (->> (uncompleted-migrations config store)
+                        (remove #(future-migration? now %))
+                        (map proto/id)
+                        distinct
+                        sort
+                        (take-while #(< % migration-id))
+                        set)
+               migrations (filter (comp ids proto/id) (mig/list-migrations config))
+               regular    (remove repeatable-migration? migrations)
+               repeatable (pending-repeatable store migrations)]
+           (run-migrate-batch config store regular repeatable)))))
 
 (defn rollback-until-just-after
   "Migrate down all migrations after migration-id. This only considers completed

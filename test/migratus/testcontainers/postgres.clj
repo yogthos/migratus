@@ -3,17 +3,18 @@
   {:authors ["Eugen Stan"]}
   (:require [clj-test-containers.core :as tc]
             [clojure.tools.logging :as log]
-            [clojure.set :as set]
             [clojure.test :refer [deftest is testing]]
             [migratus.test.migration.sql :as test-sql]
             [migratus.core :as migratus]
+            [migratus.database :as db]
             [migratus.migration.sql :as sql-mig]
             [migratus.migrations :as mig]
             [migratus.protocols :as proto]
             [migratus.utils :as utils]
             [next.jdbc :as jdbc]
             [next.jdbc.result-set :as rs]
-            [next.jdbc.transaction :as jdbc-tx]))
+            [next.jdbc.transaction :as jdbc-tx])
+  (:import java.sql.SQLException))
 
 (def postgres-image (or (System/getenv "MIGRATUS_TESTCONTAINERS_POSTGRES_IMAGE") 
                         "postgres:14"))
@@ -24,6 +25,28 @@
                         :wait-for      {:wait-strategy :port}})
 
 
+(defn- pg-datasource
+  "A datasource for the container, once it accepts connections. The port is open
+   before that, since the image restarts the server after initializing it."
+  [initialized-pg-container]
+  (let [ds (jdbc/get-datasource {:dbtype   "postgresql"
+                                 :dbname   "postgres"
+                                 :user     "postgres"
+                                 :password "pw"
+                                 :host     (:host initialized-pg-container)
+                                 :port     (get (:mapped-ports initialized-pg-container) 5432)})]
+    (loop [attempts 60]
+      (when-let [e (try
+                     (jdbc/execute! ds ["SELECT 1"])
+                     nil
+                     (catch SQLException e e))]
+        (when (zero? attempts)
+          (throw e))
+        (Thread/sleep 500)
+        (recur (dec attempts))))
+    ds))
+
+
 (deftest postgres-migrations-test
 
   (testing "Migrations are applied successfully in PostgreSQL."
@@ -32,13 +55,7 @@
       (let [pg-container (tc/create pg-container-spec)
             initialized-pg-container (tc/start! pg-container)
             meta->table-names #(into #{} (map :pg_class/table_name %))]
-        (Thread/sleep 1000)
-        (let [ds (jdbc/get-datasource {:dbtype   "postgresql"
-                                       :dbname   "postgres"
-                                       :user     "postgres"
-                                       :password "pw"
-                                       :host     (:host initialized-pg-container)
-                                       :port     (get (:mapped-ports initialized-pg-container) 5432)})
+        (let [ds (pg-datasource initialized-pg-container)
               config {:store                :database
                       :migration-dir        "migrations-postgres"
                       :init-script          "init.sql"
@@ -63,28 +80,17 @@
           (migratus/migrate config)
           (let [db-meta (test-sql/db-tables-and-views ds)
                 table-names (meta->table-names db-meta)
-                expected-tables #{"quux" "foo" "foo_bar"}]
+                expected-tables #{"quux" "foo" "foo_bar"
+                                  (db/run-table-name "foo_bar")
+                                  (db/run-members-table-name "foo_bar")}]
             (log/info "Tables are" table-names)
-            (is (= (count expected-tables) (count db-meta))
-                (str "expected table count is ok."))
-
-            (is (set/subset? expected-tables table-names)
-                "contains some tables that we expect")))
+            (is (= expected-tables table-names))))
 
         (tc/stop! initialized-pg-container)))))
-
-(defn- pg-datasource [initialized-pg-container]
-  (jdbc/get-datasource {:dbtype   "postgresql"
-                        :dbname   "postgres"
-                        :user     "postgres"
-                        :password "pw"
-                        :host     (:host initialized-pg-container)
-                        :port     (get (:mapped-ports initialized-pg-container) 5432)}))
 
 (deftest comments-test
   (let [pg-container (tc/create pg-container-spec)
         initialized-pg-container (tc/start! pg-container)]
-    (Thread/sleep 1000)
     (let [ds     (pg-datasource initialized-pg-container)
           config {:store                :database
                   :migration-dir        "migrations-postgres-comments"
@@ -106,7 +112,6 @@
 (deftest failure-test
   (let [pg-container (tc/create pg-container-spec)
         initialized-pg-container (tc/start! pg-container)]
-    (Thread/sleep 1000)
     (let [ds     (pg-datasource initialized-pg-container)
           config {:store                :database
                   :migration-dir        "migrations-postgres-comments"
@@ -136,7 +141,6 @@
   (testing "issue #274: :migrate-in-transaction? runs a whole batch of pending migrations atomically"
     (let [pg-container (tc/create pg-container-spec)
           initialized-pg-container (tc/start! pg-container)]
-      (Thread/sleep 1000)
       (let [ds (pg-datasource initialized-pg-container)
             table-exists? (fn [table]
                             (contains? (->> (test-sql/db-tables-and-views ds)
@@ -166,7 +170,6 @@
            and are skipped on the next run while their checksum is unchanged"
     (let [pg-container (tc/create pg-container-spec)
           initialized-pg-container (tc/start! pg-container)]
-      (Thread/sleep 1000)
       (let [ds (pg-datasource initialized-pg-container)
             config {:store                :database
                     :migration-dir        "migrations-repeatable"
@@ -220,4 +223,20 @@
             (is (not= applied-before (trigger-applied-at))
                 "the repeatable migration re-ran because its checksum changed")))
 
+        (tc/stop! initialized-pg-container)))))
+
+(deftest repeatable-in-single-transaction-test
+  (testing "a repeatable migration can be applied in the batch transaction before any run has been tracked"
+    (let [pg-container (tc/create pg-container-spec)
+          initialized-pg-container (tc/start! pg-container)]
+      (let [ds (pg-datasource initialized-pg-container)
+            config {:store                   :database
+                    :migration-dir           "migrations-repeatable"
+                    :init-script             "init.sql"
+                    :migrate-in-transaction? true
+                    :db                      {:datasource ds}}]
+        (migratus/init config)
+        (is (nil? (migratus/up config 20220820030400 20220820030300)))
+        (is (= ["create-table-quux"] (migratus/completed-list config)))
+        (is (= [] (migratus/pending-list config)))
         (tc/stop! initialized-pg-container)))))
