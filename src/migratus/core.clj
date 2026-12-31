@@ -325,19 +325,34 @@
            (execute-in-tx config store (fn [] (run-migrate store regular repeatable)))))))
 
 (defn- down-migrations!
+  "Returns :ignore, without going on to the next migration, if another instance
+  has the table reserved, nil otherwise."
   [store migrations]
   (when (seq migrations)
     (log/info "Running down for" (pr-str (vec (map proto/id migrations))))
-    (doseq [migration migrations]
-      (log/info "Down" (migration-name migration))
-      (proto/migrate-down store migration))))
+    (loop [[migration & more] migrations]
+      (when migration
+        (log/info "Down" (migration-name migration))
+        (if (= :ignore (proto/migrate-down store migration))
+          (do
+            (log/info "Migration reserved by another instance. Ignoring.")
+            :ignore)
+          (recur more))))))
+
+(defn- warn-of-missing
+  "Logs which of the ids, of completed migrations, aren't those of any of the
+  available ones, and so can't be brought down."
+  [ids available]
+  (when-let [missing (seq (remove (set (map proto/id available)) ids))]
+    (log/warn "Not running down for" (pr-str (vec missing))
+              "since there are no such migrations in the migration directory")))
 
 (defn- run-down [config store ids]
   (let [completed  (set (proto/completed-ids store))
         ids        (set/intersection (set ids) completed)
-        migrations (filter (comp ids proto/id)
-                           (mig/list-migrations config))
-        migrations (reverse (sort-by proto/id migrations))]
+        available  (mig/list-migrations config)
+        migrations (reverse (sort-by proto/id (filter (comp ids proto/id) available)))]
+    (warn-of-missing ids available)
     (down-migrations! store migrations)))
 
 (defn- run-down-ordered
@@ -345,17 +360,18 @@
   completed or repeatable."
   [config store ids]
   (let [completed (set (proto/completed-ids store))
+        ids       (filter completed (distinct ids))
+        available (mig/list-migrations config)
         by-id     (into {} (map (juxt proto/id identity))
-                        (remove repeatable-migration? (mig/list-migrations config)))
-        migrations (keep (fn [id]
-                           (when (contains? completed id)
-                             (get by-id id)))
-                         (distinct ids))]
-    (down-migrations! store migrations)))
+                        (remove repeatable-migration? available))]
+    (warn-of-missing ids available)
+    (down-migrations! store (keep by-id ids))))
 
 (defn down
   "Bring down the migrations identified by ids.
-  Any migrations that are not completed will be skipped."
+  Any migrations that are not completed will be skipped. Returns :ignore, as do
+  the rollback functions, if the table is reserved, in which case the remaining
+  migrations aren't brought down."
   [config & ids]
   (run (proto/make-store config) ids (partial run-down config)))
 
@@ -363,11 +379,12 @@
   (run-down-ordered config store (take 1 (proto/completed-ids store))))
 
 (defn- reset* [config store _]
-  (run-down config store (->> (proto/completed-ids store) sort))
-  ;; the objects repeatable migrations define may have been dropped along with
-  ;; the schema, so have the migrate that follows re-apply all of them
-  (when (some repeatable-migration? (mig/list-migrations config))
-    (proto/clear-repeatable-checksums store)))
+  (or (run-down config store (proto/completed-ids store))
+      ;; the objects repeatable migrations define may have been dropped along with
+      ;; the schema, so have the migrate that follows re-apply all of them
+      (when (some repeatable-migration? (mig/list-migrations config))
+        (proto/clear-repeatable-checksums store)
+        nil)))
 
 (defn rollback
   "Rollback the last migration that was successfully applied."
@@ -406,13 +423,13 @@
 
 (defn reset
   "Reset the database by down-ing all migrations successfully
-  applied, then up-ing all migratinos."
+  applied, then up-ing all migrations. Returns the same as migrate."
   [config]
-  (run (proto/make-store config) nil (partial reset* config))
-  (migrate config))
+  (or (run (proto/make-store config) nil (partial reset* config))
+      (migrate config)))
 
 (defn init
-  "Initialize the data store"
+  "Initialize the data store. Returns :failure if the init script isn't found."
   [config & [name]]
   (proto/init (proto/make-store config)))
 

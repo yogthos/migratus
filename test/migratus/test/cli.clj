@@ -7,6 +7,7 @@
     [clojure.test :refer [deftest is testing]]
     [migratus.cli :as cli]
     [migratus.core :as core]
+    [migratus.database :as db]
     [migratus.migrations :as mig]
     [migratus.protocols :as proto])
   (:import
@@ -145,6 +146,7 @@
                         core/migrate-until-just-before (fn [& _] (swap! ran conj :migrate-until))
                         core/rollback       (fn [& _] (swap! ran conj :rollback))
                         core/rollback-steps (fn [& _] (swap! ran conj :rollback-steps))
+                        core/rollback-last-run (fn [& _] (swap! ran conj :rollback-last-run))
                         core/create  (fn [& _] (swap! ran conj :create))
                         core/up      (fn [& _] (swap! ran conj :up))
                         core/down    (fn [& _] (swap! ran conj :down))]
@@ -174,7 +176,12 @@
                                       ["you must provide its name" "create"]
                                       ["you must provide its name" "create" "two" "names"]
                                       ["you must provide a migration-id" "up"]
-                                      ["you must provide a migration-id" "down"]]]
+                                      ["you must provide a migration-id" "down"]
+                                      ["Invalid migration-id: m1" "up" "1" "m1"]
+                                      ["Invalid migration-id: m1" "down" "m1"]
+                                      ["Invalid migration-id: 99999999999999999999" "up" "99999999999999999999"]
+                                      ["No migration with id 7, 8 in" "up" "1" "7" "8"]
+                                      ["No migration with id 7 in" "down" "7"]]]
               (testing (pr-str args)
                 (let [{:keys [out code]} (apply run-main* cfg args)]
                   (is (str/includes? out message))
@@ -184,6 +191,15 @@
         (with-redefs [core/migrate (constantly :failure)]
           (is (= 1 (:code (run-main* cfg "migrate"))))
           (is (= 1 (:code (run-main* cfg "reset"))))))
+      (testing "init without a script"
+        (is (= 1 (:code (run-main* cfg "init"))))
+        (spit (io/file root "migs" "init.sql") "CREATE TABLE from_init(id BIGINT);")
+        (is (= 0 (:code (run-main* cfg "init")))))
+      (testing "migrations skipped as another instance has the table reserved"
+        (with-redefs [db/mark-reserved (constantly false)]
+          (doseq [args [["migrate"] ["up" "1"]]]
+            (is (= 0 (:code (apply run-main* cfg args)))))
+          (is (= [] (core/completed-list cfg)))))
       (testing "the exit code is 0 otherwise"
         (doseq [args [["--help"] ["migrate" "--help"] ["reset" "--help"] ["create" "--help"]
                       ["status"] ["list"] ["list" "--applied"] ["rollback"]]]

@@ -137,6 +137,34 @@
         (is (= ["create-note"] (migratus/completed-list config)))))
     (tc/stop! initialized-pg-container)))
 
+(deftest concurrent-migrate-test
+  (testing "instances started at the same time wait for each other, and none of them fails"
+    (let [pg-container (tc/create pg-container-spec)
+          initialized-pg-container (tc/start! pg-container)]
+      (let [ds      (pg-datasource initialized-pg-container)
+            config  {:store         :database
+                     :migration-dir "migrations"
+                     :db            {:datasource ds}
+                     ;; long enough for the others to be waiting
+                     :modify-sql-fn (fn [sql] (Thread/sleep 100) sql)}
+            start   (promise)
+            ;; not futures, those would share the bindings of this thread
+            results (repeatedly 3 promise)
+            threads (mapv (fn [result]
+                            (doto (Thread. ^Runnable (fn []
+                                                       @start
+                                                       (deliver result (try
+                                                                         (migratus/migrate config)
+                                                                         (catch Throwable t t)))))
+                              .start))
+                          results)]
+        (deliver start true)
+        (run! #(.join ^Thread %) threads)
+        (is (= [nil nil nil] (mapv deref results)))
+        (is (= 3 (count (migratus/completed-list config))))
+        (is (= [] (migratus/pending-list config)))
+        (tc/stop! initialized-pg-container)))))
+
 (deftest single-transaction-rollback-test
   (testing "issue #274: :migrate-in-transaction? runs a whole batch of pending migrations atomically"
     (let [pg-container (tc/create pg-container-spec)

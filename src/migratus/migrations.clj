@@ -125,10 +125,16 @@
        (remove nil?)))
 
 (defn- read-migrations-from-location [migration-dir dir exclude-scripts properties]
-  (when migration-dir
-    (if (instance? File migration-dir)
-      (find-migration-files migration-dir exclude-scripts properties)
-      (find-migration-resources dir migration-dir exclude-scripts properties))))
+  (cond
+    ;; not an error, there may not be any migrations yet
+    (nil? migration-dir)
+    (log/warn "could not find migration directory" (str "'" dir "'"))
+
+    (instance? File migration-dir)
+    (find-migration-files migration-dir exclude-scripts properties)
+
+    :else
+    (find-migration-resources dir migration-dir exclude-scripts properties)))
 
 (defn read-migrations
   ([dir exclude-scripts properties]

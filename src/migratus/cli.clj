@@ -9,6 +9,8 @@
             [clojure.tools.cli :refer [parse-opts]]
             [clojure.tools.logging :as log]
             [migratus.core :as migratus]
+            [migratus.migrations :as mig]
+            [migratus.protocols :as proto]
             [migratus.utils :as utils])
   (:import [java.time Instant LocalDateTime ZoneId ZoneOffset]
            [java.time.format DateTimeFormatter]
@@ -405,14 +407,33 @@
       (doseq [file (migratus/create cfg name)]
         (println "Created migration" file)))))
 
+(defn- parse-id [s]
+  (try
+    (parse-long s)
+    (catch NumberFormatException _
+      nil)))
+
+(defn- unknown-ids
+  "Of the ids, those that aren't of any migration in the migration directory."
+  [cfg ids]
+  (remove (set (map proto/id (mig/list-migrations cfg))) ids))
+
 (defn- run-with-ids [f action cfg args]
-  (let [{:keys [arguments errors]} (parse-opts args help-cli-options)]
+  (let [{:keys [arguments errors]} (parse-opts args help-cli-options)
+        invalid (remove parse-id arguments)
+        ids     (keep parse-id arguments)]
     (cond
       errors (error-msg errors)
       (empty? arguments)
       (error-msg [(str "To run action " action " you must provide a migration-id as a parameter: "
                        action " <migration-id>")])
-      :else (apply f cfg (mapv parse-long arguments)))))
+      (seq invalid)
+      (error-msg [(str "Invalid migration-id: " (str/join ", " invalid))])
+      :else
+      (if-let [unknown (seq (unknown-ids cfg ids))]
+        (error-msg [(str "No migration with id " (str/join ", " unknown) " in "
+                         (utils/get-migration-dir cfg))])
+        (apply f cfg ids)))))
 
 (defn up [cfg args]
   (run-with-ids migratus/up "up" cfg args))
@@ -494,7 +515,8 @@
       (no-match-message arguments summary))))
 
 (defn -main
-  "Exits with 1 if the arguments are invalid or a migration failed."
+  "Exits with 1 if the arguments are invalid, or if a migration failed or the
+   init script is missing."
   [& args]
   (when (contains? #{::invalid :failure} (run-action args))
     (exit 1)))
