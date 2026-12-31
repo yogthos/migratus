@@ -7,6 +7,7 @@
     [clojure.test :refer [deftest is testing]]
     [migratus.cli :as cli]
     [migratus.core :as core]
+    [migratus.database :as db]
     [migratus.migrations :as mig]
     [migratus.protocols :as proto])
   (:import
@@ -86,15 +87,20 @@
     (write-migration! root id (str "m" id)
                       (str "CREATE TABLE m" id "(id BIGINT);") (str "DROP TABLE m" id ";"))))
 
-(defn- run-main
-  "What's printed to stdout and stderr by the CLI."
+(defn- run-main*
+  "What's printed to stdout and stderr by the CLI, and the code that it exits with."
   [cfg & args]
-  (let [out (StringWriter.)]
+  (let [out  (StringWriter.)
+        code (atom 0)]
     ;; the root logger's handlers aren't changed, for the sake of the tests that follow
-    (with-redefs [cli/set-logger-format (constantly nil)]
+    (with-redefs [cli/set-logger-format (constantly nil)
+                  cli/exit              #(reset! code %)]
       (binding [*out* out *err* out]
         (apply cli/-main (if cfg (concat ["--config" (pr-str cfg)] args) args))))
-    (str out)))
+    {:out (str out) :code @code}))
+
+(defn- run-main [& args]
+  (:out (apply run-main* args)))
 
 (deftest load-config-test
   (with-project
@@ -132,10 +138,73 @@
           (is (str/includes? (run-main cfg "reset" "--help") "Usage: migratus")))
         (is (str/includes? (run-main nil "rollback" "--help") "--last-run"))
         (is (str/includes? (run-main nil "--help") "--config-file")))
-      (testing "mistakes are reported"
-        (is (str/includes? (run-main cfg "--no-such-option" "migrate") "Unknown option"))
-        (is (str/includes? (run-main cfg "no-such-action") "does not support this action"))
-        (is (str/includes? (run-main cfg "create") "you must provide its name")))
+      (testing "mistakes are reported, and nothing is run"
+        (let [ran (atom [])]
+          (with-redefs [core/init    (fn [& _] (swap! ran conj :init))
+                        core/reset   (fn [& _] (swap! ran conj :reset))
+                        core/migrate (fn [& _] (swap! ran conj :migrate))
+                        core/migrate-until-just-before (fn [& _] (swap! ran conj :migrate-until))
+                        core/rollback       (fn [& _] (swap! ran conj :rollback))
+                        core/rollback-steps (fn [& _] (swap! ran conj :rollback-steps))
+                        core/rollback-last-run (fn [& _] (swap! ran conj :rollback-last-run))
+                        core/create  (fn [& _] (swap! ran conj :create))
+                        core/up      (fn [& _] (swap! ran conj :up))
+                        core/down    (fn [& _] (swap! ran conj :down))]
+            (doseq [[message & args] [["Unknown option" "--no-such-option" "migrate"]
+                                      ["Unknown option" "migrate" "--no-such-option"]
+                                      ["Unknown option" "rollback" "--no-such-option"]
+                                      ["Unknown option" "status" "--no-such-option"]
+                                      ["Unknown option" "list" "--no-such-option"]
+                                      ["Unknown option" "init" "--no-such-option"]
+                                      ["Unknown option" "reset" "--dry-run"]
+                                      ["Unknown option" "create" "--no-such-option" "name"]
+                                      ["Unknown option" "up" "--no-such-option" "1"]
+                                      ["Unknown option" "down" "--no-such-option" "1"]
+                                      ["mutually exclusive" "rollback" "--steps" "1" "--last-run"]
+                                      ["positive integer" "rollback" "--steps" "0"]
+                                      ["Unsupported format" "list" "--format" "xml"]
+                                      ["No action supplied"]
+                                      ["does not support this action" "migrat"]
+                                      ["does not support this action" "migrate" "1"]
+                                      ["does not support this action" "migrate" "--until-just-before" "1" "2"]
+                                      ["does not support this action" "rollback" "1"]
+                                      ["does not support this action" "rollback" "--steps" "1" "2"]
+                                      ["does not support this action" "status" "1"]
+                                      ["does not support this action" "list" "applied"]
+                                      ["does not support this action" "init" "1"]
+                                      ["does not support this action" "reset" "1"]
+                                      ["you must provide its name" "create"]
+                                      ["you must provide its name" "create" "two" "names"]
+                                      ["you must provide a migration-id" "up"]
+                                      ["you must provide a migration-id" "down"]
+                                      ["Invalid migration-id: m1" "up" "1" "m1"]
+                                      ["Invalid migration-id: m1" "down" "m1"]
+                                      ["Invalid migration-id: 99999999999999999999" "up" "99999999999999999999"]
+                                      ["No migration with id 7, 8 in" "up" "1" "7" "8"]
+                                      ["No migration with id 7 in" "down" "7"]]]
+              (testing (pr-str args)
+                (let [{:keys [out code]} (apply run-main* cfg args)]
+                  (is (str/includes? out message))
+                  (is (= 1 code)))))
+            (is (= [] @ran)))))
+      (testing "a migration that failed without an exception"
+        (with-redefs [core/migrate (constantly :failure)]
+          (is (= 1 (:code (run-main* cfg "migrate"))))
+          (is (= 1 (:code (run-main* cfg "reset"))))))
+      (testing "init without a script"
+        (is (= 1 (:code (run-main* cfg "init"))))
+        (spit (io/file root "migs" "init.sql") "CREATE TABLE from_init(id BIGINT);")
+        (is (= 0 (:code (run-main* cfg "init")))))
+      (testing "migrations skipped as another instance has the table reserved"
+        (with-redefs [db/mark-reserved (constantly false)]
+          (doseq [args [["migrate"] ["up" "1"]]]
+            (is (= 0 (:code (apply run-main* cfg args)))))
+          (is (= [] (core/completed-list cfg)))))
+      (testing "the exit code is 0 otherwise"
+        (doseq [args [["--help"] ["migrate" "--help"] ["reset" "--help"] ["create" "--help"]
+                      ["status"] ["list"] ["list" "--applied"] ["rollback"]]]
+          (testing (pr-str args)
+            (is (= 0 (:code (apply run-main* cfg args)))))))
       (testing "a failure is thrown, so that the process exits with an error"
         (write-migration! root 9 "bad" "CREATE TABLE;" "SELECT 1;")
         (is (thrown? Exception (run-main cfg "up" "9")))

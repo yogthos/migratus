@@ -9,6 +9,8 @@
             [clojure.tools.cli :refer [parse-opts]]
             [clojure.tools.logging :as log]
             [migratus.core :as migratus]
+            [migratus.migrations :as mig]
+            [migratus.protocols :as proto]
             [migratus.utils :as utils])
   (:import [java.time Instant LocalDateTime ZoneId ZoneOffset]
            [java.time.format DateTimeFormatter]
@@ -37,6 +39,10 @@
     :default 0
     :update-fn inc]
    ["-h" "--help"]])
+
+(def ^:private help-cli-options
+  "Of the actions that don't have any others."
+  [["-h" "--help"]])
 
 (def status-cli-options
   [[nil "--show-config" "Display the configuration, without the database password"]
@@ -84,41 +90,46 @@
         options-summary]
        (str/join \newline)))
 
-(defn error-msg [errors]
+(defn error-msg
+  "Prints the errors. Returns ::invalid, which makes -main exit with an error."
+  [errors]
   (binding [*out* *err*]
     (println "The following errors occurred while parsing your command:\n\n"
-             (str/join  \newline errors))))
+             (str/join  \newline errors)))
+  ::invalid)
 
 (defn no-match-message
-  "No matching clause message info"
+  "No matching clause message info. Returns ::invalid, like error-msg."
   [arguments summary]
   (binding [*out* *err*]
     (println "Migratus API does not support this action(s) : " arguments "\n\n"
-              (usage summary))))
+              (usage summary)))
+  ::invalid)
 
 (defn- censor-config [cfg]
   (cond-> cfg
     (map? (:db cfg)) (update :db utils/censor-password)))
 
 (defn run-migrate [cfg args]
-  (let [{:keys [options errors summary]} (parse-opts args migrate-cli-options :in-order true)]
+  (let [{:keys [options arguments errors summary]} (parse-opts args migrate-cli-options :in-order true)]
 
     (cond
       errors (error-msg errors)
+      (seq arguments) (no-match-message args summary)
       (:until-just-before options)
       (do (log/debug "configuration is: \n" (censor-config cfg) "\n"
                     "until just before:" (:until-just-before options))
           (migratus/migrate-until-just-before cfg (:until-just-before options)))
-      (empty? args)
+      :else
       (do (log/debug "calling (migrate cfg)" (censor-config cfg))
-          (migratus/migrate cfg))
-      :else (no-match-message args summary))))
+          (migratus/migrate cfg)))))
 
 (defn run-rollback [cfg args]
-  (let [{:keys [options errors summary]} (parse-opts args rollback-cli-options :in-order true)]
+  (let [{:keys [options arguments errors summary]} (parse-opts args rollback-cli-options :in-order true)]
 
     (cond
       errors (error-msg errors)
+      (seq arguments) (no-match-message args summary)
 
       (> (count (filter some? [(:until-just-after options)
                                (:steps options)
@@ -140,11 +151,9 @@
       (do (log/debug "configuration is: \n" (censor-config cfg))
           (migratus/rollback-last-run cfg))
 
-      (empty? args)
+      :else
       (do (log/debug "configuration is: \n" (censor-config cfg))
-          (migratus/rollback cfg))
-
-      :else (no-match-message args summary))))
+          (migratus/rollback cfg)))))
 
 (defn util-date-to-local-datetime [^Date util-date]
   (when (some? util-date)
@@ -223,20 +232,20 @@
   (cli-print-migs! migs format {:pending true}))
 
 (defn run-list [cfg args]
-  (let [{:keys [options errors summary]} (parse-opts args list-cli-options :in-order true)
+  (let [{:keys [options arguments errors summary]} (parse-opts args list-cli-options :in-order true)
         {:keys [available pending applied]} options
         {f :format} options]
     (cond
       errors (error-msg errors)
+      (seq arguments) (no-match-message args summary)
       applied (let [applied-migs (applied-migrations cfg)]
                 (cli-print-migs! applied-migs f))
-      pending (let [pending-migs (pending-migrations cfg)]
-                (list-pending-migrations pending-migs f))
-      available (let [available-migs (parsed-migrations-data cfg)]
-                  (cli-print-migs! available-migs f))
-      (or (empty? args) f) (let [pending-migs (pending-migrations cfg)]
-                             (list-pending-migrations pending-migs f))
-      :else (no-match-message args summary))))
+      ;; pending ones are listed by default as well
+      (and available (not pending))
+      (let [available-migs (parsed-migrations-data cfg)]
+        (cli-print-migs! available-migs f))
+      :else (let [pending-migs (pending-migrations cfg)]
+              (list-pending-migrations pending-migs f)))))
 
 (def ^:private status-date-format (DateTimeFormatter/ofPattern "uuuu-MM-dd HH:mm:ss"))
 
@@ -387,29 +396,60 @@
 
 (defn create
   "Creates the files for a migration and prints their names."
-  [cfg [name]]
-  (if (str/blank? name)
-    (error-msg ["To create a migration you must provide its name: create <name>"])
-    (doseq [file (migratus/create cfg name)]
-      (println "Created migration" file))))
+  [cfg args]
+  (let [{:keys [arguments errors]} (parse-opts args help-cli-options)
+        [name & more] arguments]
+    (cond
+      errors (error-msg errors)
+      (or (str/blank? name) more)
+      (error-msg ["To create a migration you must provide its name: create <name>"])
+      :else
+      (doseq [file (migratus/create cfg name)]
+        (println "Created migration" file)))))
+
+(defn- parse-id [s]
+  (try
+    (parse-long s)
+    (catch NumberFormatException _
+      nil)))
+
+(defn- unknown-ids
+  "Of the ids, those that aren't of any migration in the migration directory."
+  [cfg ids]
+  (remove (set (map proto/id (mig/list-migrations cfg))) ids))
+
+(defn- run-with-ids [f action cfg args]
+  (let [{:keys [arguments errors]} (parse-opts args help-cli-options)
+        invalid (remove parse-id arguments)
+        ids     (keep parse-id arguments)]
+    (cond
+      errors (error-msg errors)
+      (empty? arguments)
+      (error-msg [(str "To run action " action " you must provide a migration-id as a parameter: "
+                       action " <migration-id>")])
+      (seq invalid)
+      (error-msg [(str "Invalid migration-id: " (str/join ", " invalid))])
+      :else
+      (if-let [unknown (seq (unknown-ids cfg ids))]
+        (error-msg [(str "No migration with id " (str/join ", " unknown) " in "
+                         (utils/get-migration-dir cfg))])
+        (apply f cfg ids)))))
 
 (defn up [cfg args]
-  (if (empty? args)
-    (binding [*out* *err*]
-      (println "To run action up you must provide a migration-id as a parameter:
-                   up <migration-id>"))
-    (->> args
-         (map #(parse-long %))
-         (apply migratus/up cfg))))
+  (run-with-ids migratus/up "up" cfg args))
 
 (defn down [cfg args]
-  (if (empty? args)
-    (binding [*out* *err*]
-      (println "To run action down you must provide a migration-id as a parameter:
-                   down <migration-id>"))
-    (->> args
-         (map #(parse-long %))
-         (apply migratus/down cfg))))
+  (run-with-ids migratus/down "down" cfg args))
+
+(defn- run-without-args [f cfg args]
+  (let [{:keys [arguments errors summary]} (parse-opts args help-cli-options)]
+    (cond
+      errors (error-msg errors)
+      (seq arguments) (no-match-message args summary)
+      :else (f cfg))))
+
+(defn- exit [code]
+  (System/exit code))
 
 (defn- jul-available?
   "Jolt has no java.util.logging. What's logged there is up to its own backend."
@@ -422,11 +462,11 @@
 
 (def ^:private actions
   "Of those that need a complete configuration, the function to run."
-  {"init"     (fn [cfg _] (migratus/init cfg))
+  {"init"     (fn [cfg args] (run-without-args migratus/init cfg args))
    "status"   run-status
    "migrate"  run-migrate
    "rollback" run-rollback
-   "reset"    (fn [cfg _] (migratus/reset cfg))
+   "reset"    (fn [cfg args] (run-without-args migratus/reset cfg args))
    "up"       up
    "down"     down
    "list"     run-list})
@@ -437,7 +477,10 @@
    "rollback" rollback-cli-options
    "list"     list-cli-options})
 
-(defn -main [& args]
+(defn- run-action
+  "Runs what's asked for by the command line arguments. Returns ::invalid if
+   there's something wrong with those, or else what the action returns."
+  [args]
   (let [{:keys [options arguments errors summary]} (parse-opts args global-cli-options :in-order true)
         [action & action-args] arguments
         action      (some-> action str/lower-case)
@@ -448,10 +491,13 @@
       errors
       (error-msg errors)
 
-      (or (:help options) (nil? action))
+      (:help options)
       (println (usage summary))
 
-      ;; checked before running anything, not every action looks at its arguments
+      (nil? action)
+      (error-msg ["No action supplied" "" (usage summary)])
+
+      ;; checked before running anything, so that the action doesn't have to
       (some #{"-h" "--help"} action-args)
       (println (usage (if-let [cli-options (action-options action)]
                         (:summary (parse-opts [] cli-options))
@@ -467,3 +513,10 @@
 
       :else
       (no-match-message arguments summary))))
+
+(defn -main
+  "Exits with 1 if the arguments are invalid, or if a migration failed or the
+   init script is missing."
+  [& args]
+  (when (contains? #{::invalid :failure} (run-action args))
+    (exit 1)))

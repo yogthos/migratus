@@ -19,6 +19,13 @@
 * the CLI also takes its configuration from environment variables and from an EDN map given as `--config`, see [the README](README.md#using-migratus-from-the-command-line). Configuration files are read as plain EDN, so `#=` isn't evaluated anymore ([#240](https://github.com/yogthos/migratus/issues/240))
 * add a `status` CLI command, `migratus.core/migration-status`, and an example project for PostgreSQL ([#240](https://github.com/yogthos/migratus/issues/240))
 * fix `--help` for CLI commands. `reset --help` used to reset the database
+* behaviour change: the CLI exits with 1 for an unknown command, option or argument, or a migration that failed, instead of 0. Unknown options for `init`, `reset` and `create` are no longer ignored: `reset --dry-run` used to reset the database
+* the CLI reports ids given to `up` and `down` that aren't numbers, or that aren't in the migration directory
+* fix `migrate` and `up` returning `:failure`, without applying the remaining migrations, if another instance applied one of them in the meantime
+* fix instances that are started at the same time failing to create the migration table, or to add columns to it
+* fix `rollback-steps`, `rollback-last-run`, `rollback-until-just-after` and `down` skipping a migration, and carrying on with earlier ones, if the table was reserved. They stop and return `:ignore`, and so does `reset`, without migrating
+* `init` returns `:failure` if the init script isn't found
+* log a warning if the migration directory isn't found, or a migration can't be rolled back since it isn't in there
 * fix the CLI on Jolt, and log messages running into each other on the JVM
 * allow `:migration-dir` to be an absolute path
 * fix the `list` CLI command always showing repeatable migrations as pending, listing migrations in no particular order, printing EDN that can't be read, and failing with databases that don't return a `java.util.Date`

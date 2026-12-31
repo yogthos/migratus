@@ -225,14 +225,16 @@
      (with-reservation db table-name
        (fn []
          (try
-           (when-not (complete? db table-name id)
-             (proto/up migration (assoc config :conn db))
-             ;; marking it complete comes last: if anything before that fails
-             ;; the migration is backed out
-             (when run-id
-               (record-run-member! db table-name run-id id))
-             (mark-complete db table-name name id)
-             :success)
+           (if (complete? db table-name id)
+             (log/info "Migration" name "has been applied by another instance")
+             (do
+               (proto/up migration (assoc config :conn db))
+               ;; marking it complete comes last: if anything before that fails
+               ;; the migration is backed out
+               (when run-id
+                 (record-run-member! db table-name run-id id))
+               (mark-complete db table-name name id)))
+           :success
            (catch Throwable up-e
              (if tx-handles-ddl?
                (log/error (format "Migration %s failed because %s" name (.getMessage up-e)))
@@ -286,6 +288,21 @@
   [connectable modify-sql-fn sql]
   (doseq [statement (modify-sql-fn sql)]
     (jdbc/execute! connectable [statement])))
+
+(defn- change-schema-unless!
+  "Calls change!, unless done? returns true. If it fails that isn't an error if
+   done? returns true by then: another instance made the change in the meantime."
+  [done? change!]
+  (when-not (done?)
+    (try
+      (change!)
+      (catch SQLException e
+        (when-not (try
+                    (done?)
+                    ;; the transaction is aborted, e says why
+                    (catch SQLException _
+                      false))
+          (throw e))))))
 
 (defn- create-table-if-missing!
   [db table-name modify-sql-fn ddl]
@@ -371,10 +388,12 @@
    upgrading migratus doesn't alter the migration table of projects that
    don't use repeatable migrations."
   [db table-name modify-sql-fn]
-  (when-not (contains? (column-names db table-name) "checksum")
-    (log/info "adding checksum column to migration table" (str "'" table-name "'"))
-    (execute-modified! (connection-or-spec db) modify-sql-fn
-                       (str "ALTER TABLE " table-name " ADD checksum BIGINT"))))
+  (change-schema-unless!
+   #(contains? (column-names db table-name) "checksum")
+   (fn []
+     (log/info "adding checksum column to migration table" (str "'" table-name "'"))
+     (execute-modified! (connection-or-spec db) modify-sql-fn
+                        (str "ALTER TABLE " table-name " ADD checksum BIGINT")))))
 
 (defn clear-repeatable-checksums* [db table-name]
   (when (contains? (column-names db table-name) "checksum")
@@ -571,14 +590,14 @@
   ;; rollback only. That is, the act of detecting that it is necessary to create
   ;; the table renders the current transaction unusable for that purpose. I
   ;; blame Heisenberg.
-  (or (table-exists? db table-name)
-      (create-migration-table! db modify-sql-fn table-name))
-  (or (migration-table-up-to-date? db table-name)
-      (update-migration-table! db modify-sql-fn table-name)))
+  (change-schema-unless! #(table-exists? db table-name)
+                         #(create-migration-table! db modify-sql-fn table-name))
+  (change-schema-unless! #(migration-table-up-to-date? db table-name)
+                         #(update-migration-table! db modify-sql-fn table-name)))
 
 (defn run-init-script! [init-script-name init-script conn modify-sql-fn _transaction?]
   (try
-    (log/info "running initialization script '" init-script-name "'")
+    (log/info "running initialization script" (str "'" init-script-name "'"))
     (log/trace "\n" init-script "\n")
     ;; Split the script into individual statements so that multiple statements
     ;; work regardless of the JDBC driver (see #93). Unlike migrations, the
@@ -604,7 +623,9 @@
       (jdbc/with-transaction [t-con (connection-or-spec db)]
         (run-init-script! init-script-name init-script t-con modify-sql-fn transaction?))
       (run-init-script! init-script-name init-script (connection-or-spec db) modify-sql-fn transaction?))
-    (log/error "could not locate the initialization script '" init-script-name "'")))
+    (do
+      (log/error "could not locate the initialization script" (str "'" init-script-name "'"))
+      :failure)))
 
 (defn init-db! [db migration-dir init-script-name modify-sql-fn transaction? properties]
   (let [dir (utils/ensure-trailing-slash migration-dir)]

@@ -255,6 +255,11 @@ The [configuration](#configuration) is merged from these sources, the later ones
 
 These come before the command: `clojure -M:migratus --config-file dev.edn migrate`.
 
+The exit code is 1 if a migration fails, or if there's something wrong with the command, its options or the
+configuration, in which case nothing is run. That includes an id given to `up` or `down` that isn't in the
+migration directory, and `init` without an init script. It's 0 if migrations are skipped because another instance
+has the migration table reserved.
+
 See [examples/postgres](examples/postgres) for a complete project.
 
 #### Using Migratus with Jolt
