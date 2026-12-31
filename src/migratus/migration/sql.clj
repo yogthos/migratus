@@ -11,10 +11,40 @@
               SQLException)
     java.util.regex.Pattern))
 
-(def ^Pattern sep (Pattern/compile "^.*--;;.*\r?\n" Pattern/MULTILINE))
-(def ^Pattern sql-comment (Pattern/compile "--.*" Pattern/MULTILINE))
-(def ^Pattern sql-comment-without-expect (Pattern/compile "--((?! *expect).)*$" Pattern/MULTILINE))
-(def ^Pattern empty-line (Pattern/compile "^[ ]+" Pattern/MULTILINE))
+(def ^Pattern sep (Pattern/compile "--+;;.*(?:\r?\n|\\z)"))
+
+(def ^:private block-comment
+  ;; excludes /*! */ and /*+ */, which hold SQL that MySQL runs and optimizer hints
+  "/\\*(?![!+])(?:[^*]|\\*(?!/))*+\\*/")
+
+(def ^:private ^Pattern sql-token
+  "The parts of a script in which `--`, `;` and quotes have no special meaning,
+   along with the `--` comments themselves. Finding whole tokens is what tells
+   a comment from the `--` in '5--10'. A quote or $tag$ that is never closed
+   doesn't match, so it can't hide the comments that follow it."
+  (Pattern/compile
+    (str/join "|"
+              ["[eE]'(?:[^'\\\\]|\\\\.|'')*+'" ; Postgres E'it\'s'
+               ;; Words are tokens so that the E' in SOME'..' or the $b$ in a$b$c
+               ;; isn't found. A lookbehind would do, but is very slow on Jolt.
+               "\\w[\\w$]*+"
+               ;; A backslash is an ordinary character in standard SQL, 'C:\',
+               ;; and an escape in MySQL, 'it\'s'. A literal can't be directly
+               ;; followed by a word, so there the quote has to be an escaped one.
+               "'(?:[^'\\\\]|''|\\\\'(?=\\w)|\\\\)*+'"
+               "\"[^\"]*+\""
+               "`[^`]*+`"
+               "\\$((?:[a-zA-Z_]\\w*)?)\\$.*?\\$\\1\\$" ; Postgres $tag$ body $tag$
+               "/\\*.*?\\*/"
+               "--[^\r\n]*"])
+    Pattern/DOTALL))
+
+(def ^:private ^Pattern trailing-block-comments
+  "Also matches any other token, so that a semicolon inside one isn't found."
+  (Pattern/compile (str sql-token "|;\\s*(?:" block-comment "\\s*)++\\z") Pattern/DOTALL))
+
+(def ^:private ^Pattern no-sql
+  (Pattern/compile (str "(?:\\s|" block-comment ")*+")))
 
 (defn- leading-comment-lines
   "The leading `--`-comment (and blank) lines at the top of a script, up to
@@ -38,52 +68,82 @@
 (defn repeatable? [sql]
   (has-marker? sql "-- :repeatable"))
 
-(defn sanitize [command expect-results?]
+(defn- expectation
+  "The number of rows in an `-- expect n;;` comment, nil for any other token."
+  [token]
+  (some->> token (re-matches #"-- expect (-?\d+)\s*;;\s*") second Long/parseLong))
+
+(defn- remove-line-comments
+  "Removes the `--` comments for which remove? returns true."
+  [sql remove?]
+  (str/replace sql sql-token
+               (fn [[token]]
+                 (if (and (str/starts-with? token "--") (remove? token))
+                   ""
+                   token))))
+
+(defn sanitize
+  "Removes `--` comments, except for the `-- expect n;;` ones when
+   expect-results? is set, and any comments after the last semicolon. JDBC
+   drivers can take what follows a semicolon for another statement (see #208)."
+  [command expect-results?]
   (-> command
-      (clojure.string/replace (if expect-results? sql-comment-without-expect sql-comment) "")
-      (clojure.string/replace empty-line "")))
+      (remove-line-comments (if expect-results? (complement expectation) (constantly true)))
+      (str/replace trailing-block-comments
+                   (fn [[token]] (if (str/starts-with? token ";") ";" token)))
+      (str/trim)))
+
+(defn- no-sql?
+  "True for a script that has only comments and whitespace in it."
+  [sql]
+  (boolean (re-matches no-sql (sanitize sql false))))
 
 (defn split-commands [commands expect-results?]
   (->> (.split sep commands)
+       (remove no-sql?)
        (map #(sanitize % expect-results?))
-       (remove empty?)
        (not-empty)))
 
 (defn split-init-commands
   "Split an init script into statements on '--;;' separators. Unlike
    split-commands, each statement's original text is preserved (comments are
-   NOT stripped), so '--' inside a string literal stays intact and the JDBC
-   driver parses any comments itself. Sections that contain only comments or
-   whitespace are dropped rather than executed as empty statements."
+   NOT stripped), and the JDBC driver parses any comments itself. Sections that
+   contain only comments or whitespace are dropped rather than executed as
+   empty statements."
   [commands]
   (->> (.split sep commands)
-       (remove #(str/blank? (sanitize % nil)))
+       (remove no-sql?)
        (map str/trim)
        (not-empty)))
 
 (defn check-expectations [result c]
-  (let [[_full-str expect-str command] (re-matches #"(?sm).*\s*-- expect (.*);;\n+(.*)" c)]
-    (assert expect-str (str "No expectation on command: " c))
-    (let [expected   (some-> expect-str Long/parseLong)
-          actual     (some-> result first)
-          different? (not= actual expected)
-          message    (format "%s %d"
-                             (some-> command (clojure.string/split #"\s+" 2) first clojure.string/upper-case)
-                             actual)]
-      (if different?
-        (log/error message "Expected" expected)
-        (log/info message)))))
+  (let [expected (last (keep (comp expectation first) (re-seq sql-token c)))]
+    (assert expected (str "No expectation on command: " c))
+    (let [actual  (first result)
+          command (str/trim (remove-line-comments c expectation))
+          message (format "%s %d"
+                          (str/upper-case (first (str/split command #"\s+" 2)))
+                          actual)]
+      (if (= actual expected)
+        (log/info message)
+        (log/error message "Expected" expected)))))
 
-(defn wrap-modify-sql-fn [old-modify-fn]
+(defn wrap-modify-sql-fn
+  "Returns a function that applies old-modify-fn, if any, to a statement and
+   always returns a vector of statements. Those left without any SQL, such as
+   by commenting out a statement, are dropped since not every database accepts
+   them."
+  [old-modify-fn]
   (fn [sql]
     (let [modify-fn (or old-modify-fn identity)
           result (modify-fn sql)]
-      (if (string? result)
-        [result]
-        result))))
+      (into [] (remove no-sql?) (if (string? result) [result] result)))))
+
+(defn- multiple-statements? [sql]
+  (> (count (re-seq #"[^\s;][^;]*;" (str/replace sql sql-token "_"))) 1))
 
 (defn parse-commands-sql [{:keys [command-separator]} commands]
-  (when (and (nil? command-separator) (> (count (re-seq #"(?m).+?;" commands)) 1))
+  (when (and (nil? command-separator) (multiple-statements? commands))
     (log/warn "Mismatch between number of SQL statements and '--;;' separators. Please ensure each statement is separated by '--;;'."))
   (if command-separator
     (->>
@@ -115,7 +175,8 @@
   (log/trace "executing" commands)
   (cond->
     (try
-      (do-commands t-con (parse-commands-sql config commands))
+      (do-commands t-con (parse-commands-sql config (cond-> commands
+                                                      expect-results? (remove-line-comments expectation))))
       (catch SQLException e
         (log/error (format "failed to execute command:\n %s" commands))
         (loop [e e]

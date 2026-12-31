@@ -307,12 +307,15 @@
         ups (str/join "\n--;;\n" (map :up migrations))
         downs (str/join "\n--;;\n" (reverse (map :down migrations)))
         id (:id (last migrations))]
+    (when (empty? migrations)
+      (throw (IllegalArgumentException. (str "No migrations between " from-id " and " to-id "."))))
     (when (not (every? #(= (:mig-type %) :sql) migrations))
       (throw (IllegalArgumentException. "All migrations must be of the same type.")))
+    ;; check all of them before deleting any
     (doseq [migration migrations]
       (when (not (:applied migration))
-        (throw (IllegalArgumentException. (str "Migration " (:id migration) " is not applied. Apply it first."))))
-      (mig/destroy config (:name migration)))
+        (throw (IllegalArgumentException. (str "Migration " (:id migration) " is not applied. Apply it first.")))))
+    (mig/destroy-ids config (map :id migrations))
     (mig/create-squash config id name :sql ups downs)))
 
 (defn destroy

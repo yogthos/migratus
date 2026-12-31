@@ -81,6 +81,57 @@
                         :host     (:host initialized-pg-container)
                         :port     (get (:mapped-ports initialized-pg-container) 5432)}))
 
+(deftest comments-test
+  (let [pg-container (tc/create pg-container-spec)
+        initialized-pg-container (tc/start! pg-container)]
+    (Thread/sleep 1000)
+    (let [ds     (pg-datasource initialized-pg-container)
+          config {:store                :database
+                  :migration-dir        "migrations-postgres-comments"
+                  :migration-table-name "comments_migrations"
+                  :db                   {:datasource ds}}
+          query  (fn [sql]
+                   (jdbc/execute-one! ds [sql] {:builder-fn rs/as-unqualified-lower-maps}))]
+      (testing "issue #208: comments can follow the semicolon"
+        (is (nil? (migratus/migrate config)))
+        (is (= ["create-note"] (migratus/completed-list config))))
+      (testing "'--' in a string literal or a function body isn't taken for a comment"
+        (is (= {:note "5--10--"} (query "SELECT first_note() AS note")))
+        (is (re-find #"-- it's kept" (:prosrc (query "SELECT prosrc FROM pg_proc WHERE proname = 'first_note'")))))
+      (testing "the down migration is parsed the same way"
+        (migratus/rollback config)
+        (is (= [] (migratus/completed-list config)))))
+    (tc/stop! initialized-pg-container)))
+
+(deftest failure-test
+  (let [pg-container (tc/create pg-container-spec)
+        initialized-pg-container (tc/start! pg-container)]
+    (Thread/sleep 1000)
+    (let [ds     (pg-datasource initialized-pg-container)
+          config {:store                :database
+                  :migration-dir        "migrations-postgres-comments"
+                  :migration-table-name "failure_migrations"
+                  :db                   {:datasource ds}}]
+      (testing "the error thrown is the one that made the migration fail, not that the transaction is aborted"
+        (jdbc/execute! ds ["CREATE TABLE note(id bigint)"])
+        (is (thrown-with-msg? Exception #"relation \"note\" already exists" (migratus/migrate config)))
+        (jdbc/execute! ds ["DROP TABLE note"]))
+      (testing "issue #241: not being permitted to reserve the migration table isn't the same as it being reserved"
+        (jdbc/execute! ds ["CREATE ROLE reader LOGIN PASSWORD 'pw'"])
+        (jdbc/execute! ds ["GRANT SELECT ON failure_migrations TO reader"])
+        (with-open [conn (jdbc/get-connection ds {:user "reader" :password "pw"})]
+          (is (thrown-with-msg? Exception #"permission denied"
+                (migratus/migrate (assoc config :db {:connection conn})))))
+        (jdbc/execute! ds ["GRANT INSERT, DELETE ON failure_migrations TO reader"])
+        (jdbc/execute! ds ["ALTER ROLE reader SET default_transaction_read_only = on"])
+        (with-open [conn (jdbc/get-connection ds {:user "reader" :password "pw"})]
+          (is (thrown-with-msg? Exception #"read-only transaction"
+                (migratus/migrate (assoc config :db {:connection conn}))))))
+      (testing "a failed migration doesn't leave the table reserved"
+        (is (nil? (migratus/migrate config)))
+        (is (= ["create-note"] (migratus/completed-list config)))))
+    (tc/stop! initialized-pg-container)))
+
 (deftest single-transaction-rollback-test
   (testing "issue #274: :migrate-in-transaction? runs a whole batch of pending migrations atomically"
     (let [pg-container (tc/create pg-container-spec)

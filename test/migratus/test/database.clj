@@ -26,7 +26,7 @@
             [migratus.test.migration.sql :as test-sql]
             [migratus.utils :as utils])
   (:import java.io.File
-           java.sql.Connection
+           [java.sql Connection SQLException]
            java.util.jar.JarFile
            (java.util.concurrent CancellationException)))
 
@@ -89,7 +89,9 @@
     (let [jar-file    (JarFile. "test/migrations-jar/init-test.jar")
           init-script (find-init-script-resource "migrations/" jar-file "init.sql")]
       (is (not (nil? init-script)))
-      (is (= "CREATE SCHEMA foo;\n" (slurp init-script))))))
+      (is (= "CREATE SCHEMA foo;\n" (slurp init-script)))))
+  (testing "a script that isn't in the JAR file isn't found"
+    (is (nil? (find-init-script-resource "migrations/" (JarFile. "test/migrations-jar/init-test.jar") "nope.sql")))))
 
 (deftest test-make-store
   (testing "should create default table name"
@@ -246,6 +248,45 @@
                          sql)))
     (is @hook-called)))
 
+(defn- add-extra-table [sql]
+  [sql "CREATE TABLE IF NOT EXISTS extra(id bigint)"])
+
+(deftest test-modify-sql-fn-can-return-multiple-statements
+  (testing "for the statements that set up the migration table"
+    (core/migrate (assoc config
+                    :migration-dir "migrations-no-such-dir"
+                    :modify-sql-fn add-extra-table))
+    (is (test-sql/verify-table-exists? config "foo_bar"))
+    (is (test-sql/verify-table-exists? config "extra")))
+  (testing "for the init script"
+    (doseq [in-transaction? [true false]]
+      (test-sql/reset-db)
+      (core/init (assoc config
+                   :init-script "init.sql"
+                   :init-in-transaction? in-transaction?
+                   :modify-sql-fn add-extra-table))
+      (is (test-sql/verify-table-exists? config "foo"))
+      (is (test-sql/verify-table-exists? config "extra")))))
+
+(deftest test-migration-table-name-with-slash
+  (let [config (assoc config :migration-table-name "\"a/b\"")]
+    (is (nil? (core/migrate config)))
+    (is (test-sql/verify-table-exists? config "foo"))
+    (is (= 3 (count (core/completed-list config))))
+    (core/down config 20111202110600)
+    (is (= 2 (count (core/completed-list config))))))
+
+(deftest test-migration-table-name-as-symbol
+  (let [config (assoc config :migration-table-name 'foo_bar)]
+    (is (nil? (core/migrate config)))
+    (is (= 3 (count (core/completed-list config))))))
+
+(deftest test-mark-not-complete-all-accepts-a-wrapped-connection
+  (core/migrate config)
+  (with-open [conn (jdbc/get-connection (:db config))]
+    (mark-not-complete-all {:connection conn} "foo_bar" [20111202110600 20111202113000]))
+  (is (= ["multiple-statements"] (core/completed-list config))))
+
 (deftest test-migrate-until-just-before
   (is (not (test-sql/verify-table-exists? config "foo")))
   (is (not (test-sql/verify-table-exists? config "bar")))
@@ -353,6 +394,30 @@
 
   )
 
+(deftest test-failure-to-reserve-is-not-a-reservation
+  (testing "an error that isn't about another instance's reservation is thrown (#241)"
+    (doseq [e [(ex-info "Call to next.jdbc.sql/insert! did not conform to spec." {})
+               (SQLException. "permission denied for table foo_bar" "42501")
+               (SQLException. "connection refused" "08001")
+               (SQLException. "cannot execute INSERT in a read-only transaction" "25006")]]
+      (with-redefs [sql/insert! (fn [& _] (throw e))]
+        (is (identical? e (try (core/migrate config) (catch Exception e e))))
+        (is (identical? e (try (core/migrate (assoc config :migration-dir "migrations-no-tx"))
+                               (catch Exception e e))))))
+    (is (not (test-sql/verify-table-exists? config "foo"))))
+  (testing "a conflicting row or lock means the table is reserved"
+    (doseq [e [(SQLException. "duplicate key" "23505")
+               (SQLException. "lock timeout" "HYT00")
+               (SQLException. "no SQLState, as from SQLite")]]
+      (with-redefs [sql/insert! (fn [& _] (throw e))]
+        (is (= :ignore (core/migrate config)))))))
+
+(deftest test-original-error-is-thrown-when-unreserving-fails
+  (testing "Postgres rejects every statement, including the delete, once one failed in a transaction"
+    (with-redefs [sql/delete! (fn [& _] (throw (SQLException. "current transaction is aborted" "25P02")))]
+      (is (thrown-with-msg? SQLException #"MOST"
+            (core/migrate (assoc config :migration-dir "migrations-intentionally-broken")))))))
+
 (defn copy-dir
   [^File from ^File to]
   (when-not (.exists to)
@@ -436,6 +501,37 @@
         (is (re-find #"Migration 20111202110600 is not applied. Apply it first." (.getMessage e))))
       (finally
         (utils/recursive-delete migration-dir)))))
+
+(deftest test-create-squash-only-deletes-what-it-squashes
+  (let [dir    (io/file "test/migrations-squash")
+        config (assoc config :migration-dir "migrations-squash")
+        files  #(set (map (fn [^File f] (.getName f)) (.listFiles dir)))]
+    (try
+      (utils/recursive-delete dir)
+      (.mkdirs dir)
+      (doseq [[id name] [[1 "fix"] [2 "add"] [3 "fix"]]]
+        (spit (io/file dir (format "%d-%s.up.sql" id name)) (format "create table t%d(id int);" id))
+        (spit (io/file dir (format "%d-%s.down.sql" id name)) (format "drop table t%d;" id)))
+      (core/up config 1)
+      (testing "nothing is deleted if one of the migrations isn't applied"
+        (let [before (files)]
+          (is (thrown-with-msg? IllegalArgumentException #"Migration 2 is not applied"
+                (core/create-squash config 1 2 "squashed")))
+          (is (= before (files)))))
+      (testing "nothing is created if there are no migrations in the range"
+        (let [before (files)]
+          (is (thrown-with-msg? IllegalArgumentException #"No migrations between 7 and 9"
+                (core/create-squash config 7 9 "squashed")))
+          (is (= before (files)))))
+      (testing "a migration outside the range is kept, even if it has the same name as one inside"
+        (core/up config 2)
+        (core/create-squash config 1 2 "squashed")
+        (is (= #{"2-squashed.up.sql" "2-squashed.down.sql" "3-fix.up.sql" "3-fix.down.sql"}
+               (files)))
+        (is (= "create table t1(id int);\n--;;\ncreate table t2(id int);"
+               (slurp (io/file dir "2-squashed.up.sql")))))
+      (finally
+        (utils/recursive-delete dir)))))
 
 
 
